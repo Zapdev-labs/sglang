@@ -21,6 +21,8 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
+    _modules_with_quant_method,
+    device_loading_context,
     get_model_loader,
     post_load_weights,
 )
@@ -497,10 +499,69 @@ class WeightUpdater:
             # An IPC update loads its buckets in several load_weights calls with
             # no session around them: drop halves held from before, and log any
             # left after.
-            _discard_pending_weight_halves(self.get_model())
+            model, target_device = self.get_model(), torch.device(self.device)
+            _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            worker.update_weights_from_ipc(recv_req.zmq_handles)
+            stageable = [
+                (m, qm)
+                for m, qm in _modules_with_quant_method(model)
+                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+            ]
+            staged, post_err = [], None
+
+            def _revert():
+                from sglang.srt.layers.quantization import fp8_utils
+
+                for m, _ in reversed(staged):
+                    fp8_utils.revert_deepgemm_ue8m0_scales(m)
+                staged.clear()
+
+            def _restore():
+                if staged:
+                    return
+                try:
+                    for m, qm in stageable:
+                        staged.append((m, qm))
+                        with device_loading_context(m, target_device):
+                            qm.restore_weights_before_loading(m)
+                except Exception:
+                    _revert()
+                    raise
+
+            orig_loader = getattr(worker, "get_model_loader", None)
+            if stageable and orig_loader is not None:
+                worker.get_model_loader = lambda o=orig_loader: (
+                    lambda *a, fn=o(), **k: (_restore(), fn(*a, **k))[1]
+                )
+            if stageable and getattr(worker, "get_post_hook", None) is not None:
+
+                def _post_hook():
+                    nonlocal post_err
+                    try:
+                        DefaultModelLoader.postprocess_weights(model, target_device)
+                        post_load_weights(model)
+                    except Exception as exc:
+                        post_err = exc
+                        _revert()
+                        raise
+
+                worker.get_post_hook = lambda: _post_hook
+            try:
+                if stageable and orig_loader is None:
+                    _restore()
+                worker.update_weights_from_ipc(recv_req.zmq_handles)
+            except Exception:
+                try:
+                    for m, qm in staged if post_err is None else ():
+                        with device_loading_context(m, target_device):
+                            qm.process_weights_after_loading(m)
+                finally:
+                    _revert()
+                raise
+            if post_err is not None:
+                _revert()
+                raise post_err
             error = _unpaired_weight_halves_error(self.get_model())
             if error is not None:
                 logger.error(error)

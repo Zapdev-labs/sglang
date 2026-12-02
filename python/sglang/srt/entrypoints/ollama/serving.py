@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import AsyncIterator, Union
 
 import orjson
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from sglang.srt.entrypoints.ollama.protocol import (
@@ -76,13 +76,24 @@ class OllamaServing:
             {"role": msg.role, "content": msg.content} for msg in request.messages
         ]
 
-        # Apply chat template using tokenizer
-        prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_dict=False,
-        )
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+        tok = self.tokenizer_manager.tokenizer
+        if isinstance(tok, ErgoTokenizer):
+            from sglang.srt.entrypoints.openai.serving_ergo import encode_messages
+
+            sargs = getattr(self.tokenizer_manager, "server_args", None)
+            tkw = getattr(sargs, "default_chat_template_kwargs", None) or {}
+            t = request.think
+            th = tkw.get("thinking", True) if t is None else bool(t)
+            try:
+                prompt_ids = encode_messages(messages, tokenizer=tok, thinking=th)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        else:
+            prompt_ids = tok.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, return_dict=False
+            )
 
         # Convert options to sampling params
         sampling_params = self._convert_options_to_sampling_params(request.options)
