@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import copy
+import logging
+import os
 import re
-from typing import Iterable
+from typing import Iterable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -20,12 +22,19 @@ from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.exl3_tiered_experts import Exl3TieredExpertStore
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.quantization.exl3 import (
+    EXL3_PARTS,
+    Exl3Config,
+    Exl3LinearMethod,
+    exl3_matmul,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
@@ -38,20 +47,88 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.runtime_context import get_parallel
 
+logger = logging.getLogger(__name__)
+_EXL3_EXPERT_KEY_RE = re.compile(
+    r"^(?:model\.)?layers\.\d+\.feed_forward\.(up_proj|down_proj)\.\d+\."
+)
+
+
+class ErgoCpuEmbedding(nn.Module):
+    """CPU-resident token embedding table (saves ~8.6 GB VRAM on single-GPU EXL3 serving)."""
+
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.num_embeddings = vocab_size
+        self.embedding_dim = hidden_size
+        self.weight = nn.Parameter(
+            torch.empty((vocab_size, hidden_size), dtype=torch.bfloat16, device="cpu"),
+            requires_grad=False,
+        )
+
+    def _apply(self, fn, recurse=True):
+        # Never allow `.to(cuda)` to pull the 4.3 GB embedding table onto GPU VRAM.
+        return self
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        param.data.copy_(loaded_weight.to(device="cpu", dtype=param.dtype))
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = self.weight[input_ids.to("cpu", non_blocking=False)]
+        return out.to(device=input_ids.device, non_blocking=False)
+
 
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
         self.config, self.compute_dtype = c, torch.get_default_dtype()
-        dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
-        kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
-        self.tok_embeddings = VocabParallelEmbedding(c.vocab_size, c.hidden_size, **kw)
+        self._is_exl3 = isinstance(qcfg, Exl3Config)
+        self._exl3_qcfg = qcfg if self._is_exl3 else None
+        self._exl3_store: Optional[Exl3TieredExpertStore] = None
+        use_cpu_emb = self._is_exl3 and (
+            os.environ.get("SGLANG_ERGO_CPU_EMBEDDING", "1") == "1"
+        )
+        if use_cpu_emb:
+            self.tok_embeddings = ErgoCpuEmbedding(c.vocab_size, c.hidden_size)
+        else:
+            dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
+            kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
+            self.tok_embeddings = VocabParallelEmbedding(c.vocab_size, c.hidden_size, **kw)
         self.layers = nn.ModuleList(
             ErgoBlock(c, i, qcfg, add_prefix(f"layers.{i}", prefix))
             for i in range(c.num_hidden_layers)
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+
+    def init_exl3_expert_store(self, model_dir: Optional[str] = None) -> None:
+        if not self._is_exl3 or self._exl3_store is not None:
+            return
+        if not self.config.num_experts:
+            return
+        resolved_dir = (
+            model_dir
+            or os.environ.get("SGLANG_EXL3_MODEL_PATH")
+            or (self._exl3_qcfg.model_path if self._exl3_qcfg else None)
+            or getattr(self.config, "_name_or_path", None)
+        )
+        if not resolved_dir or not os.path.isdir(resolved_dir):
+            raise ValueError(
+                f"Cannot initialize EXL3 tiered expert store: invalid model_dir={resolved_dir!r}"
+            )
+        device = self.norm.weight.device
+        store = Exl3TieredExpertStore(
+            model_dir=resolved_dir,
+            num_hidden_layers=self.config.num_hidden_layers,
+            num_dense_blocks=self.config.num_dense_blocks,
+            num_experts=self.config.num_experts,
+            top_k=self.config.num_experts_per_tok,
+            device=device,
+            codebook=self._exl3_qcfg.codebook if self._exl3_qcfg else "mul1",
+        )
+        self._exl3_store = store
+        for layer in self.layers:
+            if isinstance(layer.feed_forward, ErgoMoEFeedForward):
+                layer.feed_forward._exl3_store = store
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -70,9 +147,12 @@ class ErgoModel(nn.Module):
 class ErgoForCausalLM(nn.Module):
     def __init__(self, config: ErgoConfig, quant_config=None, prefix: str = "") -> None:
         super().__init__()
+        self._is_exl3 = isinstance(quant_config, Exl3Config)
         self.config, self.model = config, ErgoModel(config, quant_config, prefix)
         dp_lm, pfx = get_parallel().enable_dp_lm_head, add_prefix("output", prefix)
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
+        if self._is_exl3:
+            o_kw["quant_config"] = quant_config
         self.output = ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
 
@@ -83,6 +163,9 @@ class ErgoForCausalLM(nn.Module):
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        if self._is_exl3:
+            self._load_weights_exl3(weights)
+            return
         expected, loaded, local_ex = _checkpoint_weight_names(self), set(), {}
         p = get_parallel()
         for ckpt_name, weight in weights:
@@ -119,6 +202,30 @@ class ErgoForCausalLM(nn.Module):
                 raise ValueError(msg)
         self.post_load_weights()
 
+    def _load_weights_exl3(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        loaded_count = 0
+        for ckpt_name, weight in weights:
+            if _EXL3_EXPERT_KEY_RE.match(ckpt_name):
+                # Routed experts are streamed on demand via Exl3TieredExpertStore.
+                continue
+            name = ckpt_name if ckpt_name.startswith("output.") else f"model.{ckpt_name}"
+            mod_name, _, leaf = name.rpartition(".")
+            if leaf in EXL3_PARTS:
+                mod = self.get_submodule(mod_name)
+                qm = getattr(mod, "quant_method", None)
+                if not isinstance(qm, Exl3LinearMethod):
+                    raise ValueError(
+                        f"Expected Exl3LinearMethod for {ckpt_name}, got {type(qm).__name__}"
+                    )
+                qm.load_exl3_part(mod, leaf, weight)
+            else:
+                mod = self.get_submodule(mod_name)
+                _load_checkpoint_weight(mod, leaf, weight)
+            loaded_count += 1
+        logger.info("Loaded %d resident Ergo EXL3 tensors", loaded_count)
+        self.post_load_weights()
+        self.model.init_exl3_expert_store()
+
     def post_load_weights(self) -> None:
         for module in self.modules():
             if isinstance(module, ErgoResidual):
@@ -150,13 +257,14 @@ class ErgoBlock(nn.Module):
     def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
         super().__init__()
         h, eps = c.hidden_size, c.rms_norm_eps
+        exl3_qcfg = qcfg if isinstance(qcfg, Exl3Config) else None
         self.attention_norm, self.ffn_norm = ErgoRMSNorm(h, eps), ErgoRMSNorm(h, eps)
-        self.attention = ErgoAttention(c, lid, add_prefix("attention", prefix))
+        self.attention = ErgoAttention(c, lid, add_prefix("attention", prefix), qcfg=exl3_qcfg)
         self.post_attention_norm = ErgoRMSNorm(h, eps)
         self.post_attention_residual = ErgoResidual(h)
         pfx = add_prefix("feed_forward", prefix)
         if not c.num_experts or lid < c.num_dense_blocks:
-            self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx)
+            self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx, qcfg=exl3_qcfg)
         else:
             self.feed_forward = ErgoMoEFeedForward(c, lid, qcfg, pfx)
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
@@ -170,12 +278,12 @@ class ErgoBlock(nn.Module):
 
 
 class ErgoAttention(nn.Module):
-    def __init__(self, c: ErgoConfig, layer_id: int, prefix: str) -> None:
+    def __init__(self, c: ErgoConfig, layer_id: int, prefix: str, qcfg=None) -> None:
         super().__init__()
         h, hd, eps = c.hidden_size, c.head_dim, c.rms_norm_eps
         nh, nkv, self.head_dim = c.num_attention_heads, c.num_key_value_heads, hd
         is_local = (layer_id + 1) % c.global_attention_every_n_layers != 0
-        kw = {"bias": False, "parallel_group": "attn_tp"}
+        kw = {"bias": False, "parallel_group": "attn_tp", "quant_config": qcfg}
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
@@ -210,11 +318,11 @@ class ErgoAttention(nn.Module):
 
 
 class ErgoDenseFeedForward(nn.Module):
-    def __init__(self, c: ErgoConfig, gated: bool, prefix: str) -> None:
+    def __init__(self, c: ErgoConfig, gated: bool, prefix: str, qcfg=None) -> None:
         super().__init__()
         h = c.hidden_size
         d = c.intermediate_size if gated else c.first_dense_intermediate_size
-        kw = {"bias": False, "parallel_group": "attn_tp"}
+        kw = {"bias": False, "parallel_group": "attn_tp", "quant_config": qcfg}
         if gated:
             p_ug = add_prefix("up_gate", prefix)
             self.up_gate = _lin.MergedColumnParallelLinear(h, [d, d], prefix=p_ug, **kw)
@@ -239,6 +347,12 @@ class ErgoMoEFeedForward(nn.Module):
         # Per-expert norm precedes route reduction, so experts cannot shard across TP.
         if p.moe_tp_size != 1:
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
+        self.layer_id = lid
+        self._is_exl3 = isinstance(qcfg, Exl3Config)
+        self._exl3_store: Optional[Exl3TieredExpertStore] = None
+        self._exl3_codebook_id = qcfg.codebook_id if self._is_exl3 else 0
+        self._routed_scaling_factor = c.moe_routed_scaling_factor
+        self._top_k = c.num_experts_per_tok
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
         n_loc = ne // p.moe_ep_size
@@ -251,22 +365,31 @@ class ErgoMoEFeedForward(nn.Module):
         tk |= {"routed_scaling_factor": c.moe_routed_scaling_factor}
         tk |= {"apply_routed_scaling_factor_on_output": True}
         self.topk_router = TopK(**tk, output_format=TopKOutputFormat.STANDARD)
-        is_mxfp8 = isinstance(qcfg, Fp8Config) and qcfg.use_mxfp8
-        dg = get_moe_runner_backend().is_deep_gemm()
-        q_on_load = is_mxfp8 and not qcfg.is_checkpoint_fp8_serialized and dg
-        self.quantize_experts_on_load = q_on_load
-        ex_qcfg = copy.copy(qcfg) if q_on_load else qcfg
-        if q_on_load:
-            ex_qcfg.is_checkpoint_fp8_serialized = True
-        ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
-        ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
-        ex |= {"quant_config": ex_qcfg, "prefix": add_prefix("experts", prefix)}
-        ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
-        self.experts = FusedMoE(**ex, no_combine=True)
+        if self._is_exl3:
+            self.quantize_experts_on_load = False
+            self.experts = None
+        else:
+            is_mxfp8 = isinstance(qcfg, Fp8Config) and qcfg.use_mxfp8
+            dg = get_moe_runner_backend().is_deep_gemm()
+            q_on_load = is_mxfp8 and not qcfg.is_checkpoint_fp8_serialized and dg
+            self.quantize_experts_on_load = q_on_load
+            ex_qcfg = copy.copy(qcfg) if q_on_load else qcfg
+            if q_on_load:
+                ex_qcfg.is_checkpoint_fp8_serialized = True
+            ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
+            ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
+            ex |= {"quant_config": ex_qcfg, "prefix": add_prefix("experts", prefix)}
+            ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
+            self.experts = FusedMoE(**ex, no_combine=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         si = c.shared_intermediate_size
-        s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
+        sh_qcfg = qcfg if self._is_exl3 else None
+        s_kw = {
+            "bias": False,
+            "parallel_group": "attn_tp" if sh_tp else "replicated",
+            "quant_config": sh_qcfg,
+        }
         up_p = add_prefix("shared_up_proj", prefix)
         dn_p = add_prefix("shared_down_proj", prefix)
         self.shared_up_proj = _lin.ColumnParallelLinear(h, si, prefix=up_p, **s_kw)
@@ -275,6 +398,8 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
     def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+        if self._is_exl3:
+            return self._forward_exl3(x)
         sh, _ = self.shared_up_proj(x)
         sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
         if self.attn_tp_size == 1:
@@ -299,6 +424,106 @@ class ErgoMoEFeedForward(nn.Module):
             sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
         )
         return (routed.float() + sh_n.float()).to(x.dtype)
+
+    def _route_exl3(self, x: torch.Tensor):
+        logits = F.linear(x.float(), self.gate_kernel.float())
+        if x.is_cuda:
+            topk_out = self.topk_router(x, logits)
+            return topk_out.topk_ids, topk_out.topk_weights
+        # CPU path (used in local unit tests without CUDA).
+        scores = torch.sigmoid(logits)
+        biased = scores + self.router_bias.unsqueeze(0)
+        topk_ids = torch.topk(biased, k=self._top_k, dim=-1).indices
+        topk_w = scores.gather(1, topk_ids)
+        topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
+        if self._routed_scaling_factor is not None:
+            topk_w = topk_w * self._routed_scaling_factor
+        return topk_ids, topk_w
+
+    def _forward_exl3(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
+        store = self._exl3_store
+        if store is None:
+            raise RuntimeError(
+                f"EXL3 tiered expert store not initialized for layer {self.layer_id}"
+            )
+        n_tok, h_dim = x.shape
+        topk_ids, topk_weights = self._route_exl3(x)
+        k = topk_ids.shape[1]
+
+        flat_ids = topk_ids.reshape(-1)
+        tok_idx = torch.arange(n_tok, device=x.device).repeat_interleave(k)
+        order = torch.argsort(flat_ids, stable=True)
+        unique_es, counts = torch.unique_consecutive(flat_ids[order], return_counts=True)
+        tok_s = tok_idx[order]
+        w_s = topk_weights.reshape(-1)[order].float()
+
+        es_list = unique_es.tolist()
+        counts_list = counts.tolist()
+        expert_slices = {}
+        start = 0
+        for e, c in zip(es_list, counts_list):
+            expert_slices[e] = (tok_s[start : start + c], w_s[start : start + c])
+            start += c
+
+        # Update LRU cache during decode / small batches; avoid thrashing on large prefill.
+        update_cache = n_tok <= 16
+        waves = store.split_waves(self.layer_id, es_list)
+
+        # 1) Kick off wave 0 async RAM->GPU and NVMe->RAM->GPU transfers immediately.
+        wave0 = (
+            store.prepare_layer_experts(
+                self.layer_id, waves[0], update_cache=update_cache
+            )
+            if waves
+            else None
+        )
+
+        # 2) Overlap: run shared expert on GPU while wave 0 misses stream from RAM/NVMe.
+        sh, _ = self.shared_up_proj(x)
+        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+        sh_n = _rms_norm_rows_(
+            sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
+        )
+
+        # 3) Run routed experts wave by wave as each expert becomes ready on GPU.
+        acc = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=x.device)
+        cb = self._exl3_codebook_id
+        ex_norm_scale = self.expert_output_norm.scale
+
+        def _run_prepared(prep) -> None:
+            for eid, views in prep.iter_ready_experts():
+                rows, ww = expert_slices[eid]
+                h_up = exl3_matmul(
+                    x[rows],
+                    views.up_trellis,
+                    views.up_suh,
+                    views.up_svh,
+                    codebook_id=cb,
+                    out_dtype=x.dtype,
+                )
+                h_up = relu2(h_up, fast_math=False)
+                y = exl3_matmul(
+                    h_up,
+                    views.dn_trellis,
+                    views.dn_suh,
+                    views.dn_svh,
+                    codebook_id=cb,
+                    out_dtype=torch.float32,
+                )
+                y = F.rms_norm(y, (h_dim,), eps=self.rms_norm_eps) * ex_norm_scale[eid]
+                acc.index_add_(0, rows, y.to(x.dtype).float() * ww.unsqueeze(1))
+
+        if wave0 is not None:
+            _run_prepared(wave0)
+        for wave in waves[1:]:
+            prep = store.prepare_layer_experts(
+                self.layer_id, wave, update_cache=update_cache
+            )
+            _run_prepared(prep)
+
+        return (acc + sh_n.float()).to(x.dtype)
 
     def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
         topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
@@ -424,7 +649,7 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
             mod.weight_loader(mod.weight, shard, sid)
     elif isinstance(
         mod, (_lin.ColumnParallelLinear, _lin.RowParallelLinear)
-    ) or isinstance(mod, VocabParallelEmbedding):
+    ) or isinstance(mod, (VocabParallelEmbedding, ErgoCpuEmbedding)):
         mod.weight_loader(mod.weight, weight)
     elif leaf in ("shared_up_proj", "shared_down_proj"):
         lin = getattr(mod, leaf)

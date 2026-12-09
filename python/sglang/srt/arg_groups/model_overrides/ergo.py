@@ -35,7 +35,10 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         has_cp = getattr(tok, "control_protocol", None) is not None
         overrides["enable_strict_thinking"] = has_cp
     quant = cfg.quantization or get_quantization_config(hf_config)
-    if cfg.moe_runner_backend == "auto":
+    if quant == "exl3":
+        if not getattr(cfg, "disable_cuda_graph", False):
+            overrides["disable_cuda_graph"] = True
+    elif cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")

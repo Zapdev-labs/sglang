@@ -18,6 +18,7 @@ from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from sglang.srt.layers.quantization.exl3 import Exl3Config
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.gguf import GGUFConfig
 from sglang.srt.layers.quantization.gptq import (
@@ -66,6 +67,7 @@ from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 # Base quantization methods
 BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "inkling2": Inkling2QuantConfig,
+    "exl3": Exl3Config,
     "fp8": Fp8Config,
     "mxfp8": Fp8Config,
     "minimax_m3_nvfp4": MiniMaxM3Nvfp4Config,
@@ -160,6 +162,7 @@ if is_mps():
 
 # subset of above quant methods, supported on CPU
 CPU_QUANTIZATION_METHODS = {
+    "exl3": Exl3Config,
     "fp8": Fp8Config,
     "w8a8_int8": W8A8Int8Config,
     "compressed-tensors": CompressedTensorsConfig,

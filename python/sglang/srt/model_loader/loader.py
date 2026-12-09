@@ -791,6 +791,24 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
+            ergoq_exclude_re = None
+            if source.model_config is not None:
+                _qcfg = getattr(source.model_config.hf_config, "quantization_config", None)
+                if (
+                    isinstance(_qcfg, dict)
+                    and _qcfg.get("quant_method") == "exl3"
+                    and _qcfg.get("layout") == "ergoq-1"
+                ):
+                    import re as _re
+
+                    os.environ["SGLANG_EXL3_MODEL_PATH"] = hf_folder
+                    ergoq_exclude_re = _re.compile(
+                        r"^layers\.\d+\.feed_forward\.(up_proj|down_proj)\.\d+\."
+                    )
+                    use_multithread = False
+                    start_iterator_prefetch = False
+                    weight_loader_drop_cache_after_load = True
+
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
                 weights_iterator = fastsafetensors_weights_iterator(
@@ -822,6 +840,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    exclude_regex=ergoq_exclude_re,
                 )
 
         else:
