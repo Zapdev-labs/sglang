@@ -424,11 +424,27 @@ class Exl3TieredExpertStore:
             slot = st.ram_free_slots.pop()
             st.ram_lru[expert_id] = slot
             return slot
-        for victim_id, slot in list(st.ram_lru.items()):
-            if victim_id not in pinned_ids:
-                del st.ram_lru[victim_id]
-                st.ram_lru[expert_id] = slot
-                return slot
+        best_victim = None
+        best_slot = None
+        best_cnt = 1 << 60
+        checked = 0
+        for victim_id, slot in st.ram_lru.items():
+            if victim_id in pinned_ids:
+                continue
+            cnt = st.hit_counts[victim_id]
+            if cnt < best_cnt:
+                best_cnt = cnt
+                best_victim = victim_id
+                best_slot = slot
+            checked += 1
+            if checked >= 4:
+                break
+        if best_victim is not None and best_slot is not None:
+            if st.hit_counts[expert_id] < best_cnt:
+                return None
+            del st.ram_lru[best_victim]
+            st.ram_lru[expert_id] = best_slot
+            return best_slot
         return None
 
     @staticmethod
@@ -441,14 +457,14 @@ class Exl3TieredExpertStore:
     def _acquire_gpu_slot_with_demotion(
         self, st: _LayerTierState, expert_id: int, pinned_ids: set[int]
     ) -> Optional[int]:
-        """Allocate or evict a GPU slot (4-way LFU-guarded LRU), demoting victim to exclusive RAM."""
+        """Allocate or evict a GPU slot (LFU-admission + 4-way LFU-LRU), demoting victim to RAM."""
         if st.gpu_pool is None:
             return None
         if st.gpu_free_slots:
             slot = st.gpu_free_slots.pop()
             st.gpu_lru[expert_id] = slot
             return slot
-        # Sample up to 4 oldest non-pinned candidates and evict the one with the lowest access count.
+        # Sample up to 4 oldest non-pinned candidates and find the lowest-frequency victim.
         best_victim = None
         best_slot = None
         best_cnt = 1 << 60
@@ -464,7 +480,10 @@ class Exl3TieredExpertStore:
             checked += 1
             if checked >= 4:
                 break
+        # Admission guard: do not let a cold/1-hit expert evict a proven hotter expert!
         if best_victim is not None and best_slot is not None:
+            if st.hit_counts[expert_id] < best_cnt:
+                return None
             del st.gpu_lru[best_victim]
             if st.ram_pool is not None and best_victim not in st.ram_lru:
                 ram_slot = self._acquire_ram_slot(st, best_victim, pinned_ids)
@@ -601,15 +620,21 @@ class Exl3TieredExpertStore:
                 st.ram_free_slots.append(ram_slot)
             ram_pending.append((eid, gpu_views, ev))
 
-        # 2) Submit chunked zero-copy parallel pread tasks into pinned bounce buffers (exclusive: don't duplicate in RAM).
+        # 2) Submit chunked zero-copy parallel pread tasks.
         bounce_idx = 0
         for eid in nvme_misses_list:
             gpu_buf, gpu_views = _get_gpu_target(eid)
-            # On CPU-only (no GPU pool), store directly in RAM cache when update_cache=True.
-            if st.gpu_pool is None and update_cache and st.ram_pool is not None:
+            admitted_to_gpu = eid in st.gpu_lru
+            # If not admitted to GPU (still warm or RAM has free space), admit into exclusive Tier-2 RAM!
+            if (not admitted_to_gpu) and update_cache and st.ram_pool is not None:
                 ram_slot = self._acquire_ram_slot(st, eid, pinned_set)
-                host_buf = st.ram_pool[ram_slot] if ram_slot is not None else self._host_bounce[bounce_idx, :tb]
-                if ram_slot is None:
+                if ram_slot is not None:
+                    host_buf = st.ram_pool[ram_slot]
+                else:
+                    assert bounce_idx < self._num_staging, (
+                        f"Wave exceeded bounce capacity ({self._num_staging})"
+                    )
+                    host_buf = self._host_bounce[bounce_idx, :tb]
                     bounce_idx += 1
             else:
                 assert bounce_idx < self._num_staging, (
