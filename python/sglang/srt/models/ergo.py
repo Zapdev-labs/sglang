@@ -49,7 +49,7 @@ from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 _EXL3_EXPERT_KEY_RE = re.compile(
-    r"^(?:model\.)?layers\.\d+\.feed_forward\.(up_proj|down_proj)\.\d+\."
+    r"^(?:model\.)?layers\.\d+\.feed_forward\.((up_proj|down_proj)\.\d+\.|experts\.\d+\.)"
 )
 
 
@@ -220,9 +220,29 @@ class ErgoForCausalLM(nn.Module):
                 qm.load_exl3_part(mod, leaf, weight)
             else:
                 mod = self.get_submodule(mod_name)
+                if leaf == "weight" and isinstance(getattr(mod, "quant_method", None), Exl3LinearMethod):
+                    # Skip unquantized .weight when overridden by EXL3 patch (e.g. 6-bit output head).
+                    continue
                 _load_checkpoint_weight(mod, leaf, weight)
             loaded_count += 1
         logger.info("Loaded %d resident Ergo EXL3 tensors", loaded_count)
+        # Optional uncensored patch override (e.g. 39 attention.wo + 6-bit EXL3 output head)
+        patch_path = os.environ.get("SGLANG_EXL3_PATCH_FILE")
+        if patch_path and os.path.isfile(patch_path):
+            from safetensors import safe_open
+            patched = 0
+            with safe_open(patch_path, framework="pt", device="cpu") as pf:
+                for ckpt_name in pf.keys():
+                    weight = pf.get_tensor(ckpt_name)
+                    name = ckpt_name if ckpt_name.startswith("output.") else f"model.{ckpt_name}"
+                    mod_name, _, leaf = name.rpartition(".")
+                    mod = self.get_submodule(mod_name)
+                    if leaf in EXL3_PARTS:
+                        mod.quant_method.load_exl3_part(mod, leaf, weight)
+                    else:
+                        _load_checkpoint_weight(mod, leaf, weight)
+                    patched += 1
+            logger.info("Applied %d override tensors from %s", patched, patch_path)
         self.post_load_weights()
         self.model.init_exl3_expert_store()
 

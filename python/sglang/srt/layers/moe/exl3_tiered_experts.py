@@ -315,13 +315,22 @@ class Exl3TieredExpertStore:
     def _index_checkpoint(self) -> None:
         t0 = time.monotonic()
         for lid in range(self.num_dense_blocks, self.num_hidden_layers):
+            # Support both `ergoq-1` (`layer-NNN.safetensors`) and HF-sharded (`model-{lid+2:05d}-of-00066.safetensors`)
             fpath = os.path.join(self.model_dir, f"layer-{lid:03d}.safetensors")
             if not os.path.isfile(fpath):
-                raise FileNotFoundError(f"Missing EXL3 layer file: {fpath}")
+                fpath = os.path.join(
+                    self.model_dir, f"model-{lid + 2:05d}-of-00066.safetensors"
+                )
+            if not os.path.isfile(fpath):
+                raise FileNotFoundError(
+                    f"Missing EXL3 layer {lid} file in {self.model_dir}"
+                )
             data_start, header = _parse_safetensors_header(fpath)
             fd = os.open(fpath, os.O_RDONLY)
             entries: List[_ExpertDiskEntry] = []
             pfx = f"layers.{lid}.feed_forward."
+            # Auto-detect key layout: `up_proj.{e}.*` (ergoq-1) vs `experts.{e}.up_proj.*` (SourceHat)
+            use_experts_prefix = f"{pfx}experts.0.up_proj.trellis" in header
             for e in range(self.num_experts):
                 def _get(key: str) -> _TensorSlice:
                     meta = header.get(key)
@@ -334,14 +343,21 @@ class Exl3TieredExpertStore:
                         shape=tuple(meta["shape"]),
                     )
 
+                if use_experts_prefix:
+                    up_k = f"{pfx}experts.{e}.up_proj"
+                    dn_k = f"{pfx}experts.{e}.down_proj"
+                else:
+                    up_k = f"{pfx}up_proj.{e}"
+                    dn_k = f"{pfx}down_proj.{e}"
+
                 entries.append(
                     _ExpertDiskEntry(
-                        up_trellis=_get(f"{pfx}up_proj.{e}.trellis"),
-                        up_suh=_get(f"{pfx}up_proj.{e}.suh"),
-                        up_svh=_get(f"{pfx}up_proj.{e}.svh"),
-                        dn_trellis=_get(f"{pfx}down_proj.{e}.trellis"),
-                        dn_suh=_get(f"{pfx}down_proj.{e}.suh"),
-                        dn_svh=_get(f"{pfx}down_proj.{e}.svh"),
+                        up_trellis=_get(f"{up_k}.trellis"),
+                        up_suh=_get(f"{up_k}.suh"),
+                        up_svh=_get(f"{up_k}.svh"),
+                        dn_trellis=_get(f"{dn_k}.trellis"),
+                        dn_suh=_get(f"{dn_k}.suh"),
+                        dn_svh=_get(f"{dn_k}.svh"),
                     )
                 )
             layout = _LayerExpertLayout(entries[0])

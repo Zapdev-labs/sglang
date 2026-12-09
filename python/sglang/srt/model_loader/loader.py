@@ -797,13 +797,13 @@ class DefaultModelLoader(BaseModelLoader):
                 if (
                     isinstance(_qcfg, dict)
                     and _qcfg.get("quant_method") == "exl3"
-                    and _qcfg.get("layout") == "ergoq-1"
+                    and getattr(source.model_config.hf_config, "model_type", None) == "ergo"
                 ):
                     import re as _re
 
                     os.environ["SGLANG_EXL3_MODEL_PATH"] = hf_folder
                     ergoq_exclude_re = _re.compile(
-                        r"^layers\.\d+\.feed_forward\.(up_proj|down_proj)\.\d+\."
+                        r"^layers\.\d+\.feed_forward\.((up_proj|down_proj)\.\d+\.|experts\.\d+\.)"
                     )
                     use_multithread = False
                     start_iterator_prefetch = False
