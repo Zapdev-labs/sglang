@@ -121,6 +121,19 @@ impl BeamStreamState {
         if !self.settlement.active() {
             return;
         }
+        if !self.settlement.needs_full_output() {
+            if finish_type.is_some() {
+                settle_beam_stop(
+                    &self.settlement,
+                    delta,
+                    "",
+                    finish_type,
+                    matched_stop.as_i64(),
+                    tool_defs,
+                );
+            }
+            return;
+        }
         let full_raw = {
             let full = self.raw_output.entry(index).or_default();
             full.push_str(delta);

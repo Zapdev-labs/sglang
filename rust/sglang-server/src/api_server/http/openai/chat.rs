@@ -356,15 +356,15 @@ async fn chat_completions(
         sampling.skip_special_tokens = skip_special_tokens;
     }
     let mut needs_sampling_reverify = false;
-    if let Some(regex) = regex {
+    if let Some(regex) = regex.filter(|s| !s.is_empty()) {
         sampling.regex = Some(regex);
         needs_sampling_reverify = true;
     }
-    if let Some(ebnf) = ebnf {
+    if let Some(ebnf) = ebnf.filter(|s| !s.is_empty()) {
         sampling.ebnf = Some(ebnf);
         needs_sampling_reverify = true;
     }
-    if let Some(tag) = structural_tag {
+    if let Some(tag) = structural_tag.filter(|s| !s.is_empty()) {
         sampling.structural_tag = Some(tag);
         needs_sampling_reverify = true;
     }
@@ -1137,6 +1137,7 @@ pub(crate) fn chat_event_stream(
         let mut reasoning_tokens_by_choice = vec![0u64; count];
         let mut raw_outputs = beam_settlement
             .as_ref()
+            .filter(|s| s.needs_full_output())
             .map(|_| vec![String::new(); count])
             .unwrap_or_default();
         // One stateful reasoning splitter per choice (Python keeps a
@@ -1195,12 +1196,14 @@ pub(crate) fn chat_event_stream(
                 }
             };
             if let Some(settlement) = beam_settlement.as_ref() {
-                let raw_full = &mut raw_outputs[index];
-                raw_full.push_str(&output.text);
+                if settlement.needs_full_output() {
+                    raw_outputs[index].push_str(&output.text);
+                }
                 if let Some(finish_type) =
                     output.finish_reason.as_ref().and_then(FinishReason::kind_name)
                 {
                     let matched_id = matched_stop_token_id(&output);
+                    let raw_full = raw_outputs.get(index).map(String::as_str).unwrap_or("");
                     sglang_processor::settle_beam_stop(
                         settlement,
                         &mut output.text,

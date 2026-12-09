@@ -369,6 +369,14 @@ impl BeamStopSettlementConfig {
     pub fn holds_calls(&self) -> bool {
         self.tool_grammar || self.grammar_start == Some(BeamGrammarStart::AtAnswer)
     }
+
+    pub fn needs_full_output(&self) -> bool {
+        self.tool_grammar
+            || matches!(
+                self.grammar_start,
+                Some(BeamGrammarStart::AtAnswer | BeamGrammarStart::AfterReasoning)
+            )
+    }
 }
 
 pub fn settle_beam_stop(
