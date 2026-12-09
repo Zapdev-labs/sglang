@@ -69,6 +69,7 @@ QUANTIZATION_CHOICES = [
     "mlx_q8",  # 8 bits, group_size=64
     "unquant",
     "humming",
+    "exl3",
 ]
 
 BUILT_IN_KV_CACHE_DTYPES = (
@@ -215,6 +216,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "aiter",
     "marlin",
     "humming",
+    "exl3",
     "experimental_sgl_marlin",
     "lora_cutedsl",
     "lora_triton",

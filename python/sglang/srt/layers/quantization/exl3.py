@@ -14,15 +14,10 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch import nn
 
-from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
-)
-from sglang.srt.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
 )
 
 logger = logging.getLogger(__name__)
@@ -252,6 +247,12 @@ class Exl3Config(QuantizationConfig):
     def get_quant_method(
         self, layer: nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
+
         if isinstance(layer, ParallelLMHead):
             return Exl3LinearMethod(self, prefix)
         if isinstance(layer, VocabParallelEmbedding):
