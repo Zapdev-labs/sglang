@@ -221,7 +221,11 @@ class ErgoForCausalLM(nn.Module):
             else:
                 mod = self.get_submodule(mod_name)
                 if leaf == "weight" and isinstance(getattr(mod, "quant_method", None), Exl3LinearMethod):
-                    # Skip unquantized .weight when overridden by EXL3 patch (e.g. 6-bit output head).
+                    # Skip unquantized output.weight if overridden by EXL3 patch; load dense BF16 for layer 0 etc.
+                    if name == "output.weight" and os.environ.get("SGLANG_EXL3_PATCH_FILE"):
+                        continue
+                    mod.quant_method.load_dense_weight(mod, weight)
+                    loaded_count += 1
                     continue
                 _load_checkpoint_weight(mod, leaf, weight)
             loaded_count += 1

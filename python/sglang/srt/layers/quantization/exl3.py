@@ -289,6 +289,7 @@ class Exl3LinearMethod(LinearMethodBase):
         layer.exl3_trellis = None
         layer.exl3_suh = None
         layer.exl3_svh = None
+        layer.exl3_dense_weight = None
         # Zero-width placeholder weight so SGLang's lm_head / model inspection works cleanly.
         if not hasattr(layer, "weight"):
             layer.register_parameter(
@@ -299,10 +300,15 @@ class Exl3LinearMethod(LinearMethodBase):
                 ),
             )
 
+    def load_dense_weight(self, layer: nn.Module, tensor: torch.Tensor) -> None:
+        dev = layer.weight.device
+        layer.exl3_dense_weight = tensor.to(device=dev, dtype=layer.weight.dtype).contiguous()
+
     def load_exl3_part(
         self, layer: nn.Module, part: str, tensor: torch.Tensor
     ) -> None:
         dev = layer.weight.device
+        layer.exl3_dense_weight = None
         if part == "trellis":
             layer.exl3_trellis = tensor.to(device=dev, dtype=torch.int16).contiguous()
         elif part == "suh":
@@ -322,6 +328,8 @@ class Exl3LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if layer.exl3_dense_weight is not None:
+            return torch.nn.functional.linear(x, layer.exl3_dense_weight, bias)
         if layer.exl3_trellis is None or layer.exl3_suh is None or layer.exl3_svh is None:
             raise RuntimeError(f"EXL3 weights not loaded for {self.prefix}")
         out = exl3_matmul(
