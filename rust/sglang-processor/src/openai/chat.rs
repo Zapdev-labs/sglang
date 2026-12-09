@@ -19,8 +19,8 @@ use super::request::{
     lora_path, one, usage_flags, yes,
 };
 use super::wire::{
-    Reply, StreamState, abort_event, finish_fields, logprob_slice, logprobs_length, now,
-    unary_reply,
+    Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
+    logprobs_length, now, unary_reply,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
@@ -28,6 +28,9 @@ use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetecto
 use crate::tool_call::{
     ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
 };
+mod tools;
+
+use tools::RequestTools;
 
 mod beam;
 #[cfg(feature = "render")]
@@ -477,29 +480,44 @@ pub fn lower_chat_with_prompt(
         return Err(Unsupported("sglext_output"));
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
-    let beam_tool_choice = if is_beam_tools {
-        beam::parse_tool_choice(raw.get("tool_choice"))?
-    } else {
-        beam::BeamToolChoice::Auto
-    };
-    let (mut tool_definitions, has_message_tools) =
-        effective_tool_definitions(&raw, is_beam_tools)?;
-    if let Some(definitions) = tool_definitions.as_mut() {
-        for tool in definitions.iter_mut() {
-            if let Some(params) = tool.pointer_mut("/function/parameters") {
-                crate::schema_types::prepare_tool_schema(params);
+    let (beam_tool_choice, tool_definitions, tools, has_tools) = if is_beam_tools {
+        let beam_tool_choice = beam::parse_tool_choice(raw.get("tool_choice"))?;
+        let (mut tool_definitions, has_message_tools) = effective_tool_definitions(&raw, true)?;
+        if let Some(definitions) = tool_definitions.as_mut() {
+            for tool in definitions.iter_mut() {
+                if let Some(params) = tool.pointer_mut("/function/parameters") {
+                    crate::schema_types::prepare_tool_schema(params);
+                }
             }
         }
-    }
-    let tools = request_tools(
-        &raw,
-        tool_definitions.as_deref(),
-        has_message_tools,
-        is_beam_tools,
-        &beam_tool_choice,
-    )?;
+        let has_tools = request_tools(
+            &raw,
+            tool_definitions.as_deref(),
+            has_message_tools,
+            true,
+            &beam_tool_choice,
+        )?
+        .is_some();
+        (beam_tool_choice, tool_definitions, None, has_tools)
+    } else {
+        let tools = RequestTools::parse(&raw)?;
+        if let Some(tools) = &tools
+            && (tools.choice.forces_call() || tools.strict())
+            && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
+        {
+            return Err(Unsupported("tool_choice"));
+        }
+        let has_tools = tools.is_some();
+        let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+        (
+            beam::BeamToolChoice::Auto,
+            tool_definitions,
+            tools,
+            has_tools,
+        )
+    };
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, has_tools)?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -518,8 +536,8 @@ pub fn lower_chat_with_prompt(
         return Err(Unsupported("tool_grammar"));
     }
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let mut tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
-        (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
+    let mut tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
+        (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
             Some((parser.to_owned(), definitions.clone()))
         }
@@ -559,7 +577,7 @@ pub fn lower_chat_with_prompt(
         request.skip_special_tokens = false;
     }
     // `_process_messages`: tool output keeps the parser's special tokens.
-    if tools.is_some() {
+    if has_tools {
         request.skip_special_tokens = false;
     }
     // K3 also stops on its tool parser's `eot_token`.
@@ -608,7 +626,7 @@ pub fn lower_chat_with_prompt(
             settings,
             reasoning_parser,
             tool_call_parser,
-            has_tools: tools.is_some(),
+            has_tools,
             tool_choice: &beam_tool_choice,
             tool_definitions: tool_definitions.as_deref(),
             tool_parsing: tool_parsing.as_ref(),
@@ -640,6 +658,23 @@ pub fn lower_chat_with_prompt(
         if let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)? {
             sampling.structural_tag = Some(python_json(&tag, true));
         }
+    }
+    if let Some(tools) = &tools
+        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
+    {
+        let constrained = [
+            &sampling.regex,
+            &sampling.ebnf,
+            &sampling.structural_tag,
+            &sampling.json_schema,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
+        // `to_sampling_params` refuses a forced call next to another constraint.
+        if constrained {
+            return Err(Unsupported("invalid_request"));
+        }
+        sampling.json_schema = Some(python_json(&schema, true));
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
@@ -707,6 +742,7 @@ pub fn lower_chat_with_prompt(
         },
         include_usage,
         continuous_usage_stats,
+        kimi_messages_stream: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -1348,6 +1384,7 @@ pub struct ChatResponder {
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
+    kimi_messages_stream: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1362,6 +1399,12 @@ pub struct ChatResponder {
 }
 
 impl ChatResponder {
+    pub fn use_kimi_messages_stream(&mut self) {
+        self.kimi_messages_stream = true;
+        self.continuous_usage_stats = false;
+        self.settings.enable_cache_report = true;
+    }
+
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, mut ret: Vec<GenerateResponse>) -> Option<Reply> {
         for item in &mut ret {
@@ -1468,6 +1511,17 @@ impl ChatResponder {
         }
         let mut events = match data {
             Ok(content) => {
+                if self.kimi_messages_stream
+                    && !self.stream.started
+                    && let Some(reply) = client_abort_reply(
+                        content
+                            .meta_info
+                            .as_ref()
+                            .and_then(|m| m.finish_reason.as_ref()),
+                    )
+                {
+                    return Err(reply);
+                }
                 self.stream.started = true;
                 self.stream_frame(&content)
             }
@@ -1522,9 +1576,16 @@ impl ChatResponder {
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "role": "assistant", "content": ""}),
+                self.delta_without_reasoning(json!({"role": "assistant", "content": ""})),
                 None,
-                None,
+                self.kimi_messages_stream.then(|| {
+                    super::wire::usage(
+                        meta.prompt_tokens.into(),
+                        0,
+                        0,
+                        Some(meta.cached_tokens.into()),
+                    )
+                }),
             ));
         }
 
@@ -1601,17 +1662,9 @@ impl ChatResponder {
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            // `ChatCompletionResponseStreamChoice._serialize` omits absent tool calls.
-            let delta = |content: Value, tool_calls: Option<Value>| {
-                let mut delta =
-                    json!({"role": null, "content": content, "reasoning_content": null});
-                if let Some(tool_calls) = tool_calls {
-                    delta["tool_calls"] = tool_calls;
-                }
-                delta
-            };
             if !normal.is_empty() {
-                let mut chunk = self.chunk_json(index, delta(normal.into(), None), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1624,7 +1677,8 @@ impl ChatResponder {
                     tool_call["function"]["name"] = Value::Null;
                 }
                 let calls = json!([tool_call]);
-                let mut chunk = self.chunk_json(index, delta(Value::Null, Some(calls)), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1632,7 +1686,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "content": delta}),
+                self.delta_without_reasoning(json!({"content": delta})),
                 remaining_logprobs.take(),
                 usage,
             ));
@@ -1643,7 +1697,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null}),
+                self.delta_without_reasoning(json!({})),
                 remaining_logprobs,
                 usage,
             ));
@@ -1667,7 +1721,7 @@ impl ChatResponder {
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         if !content.is_empty() {
-            let delta = json!({"reasoning_content": null, "content": content});
+            let delta = self.delta_without_reasoning(json!({"content": content}));
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         for piece in pieces {
@@ -1682,18 +1736,18 @@ impl ChatResponder {
                     "arguments": piece.parameters,
                 },
             });
-            let delta = json!({
-                "role": null,
-                "content": null,
-                "reasoning_content": null,
-                "tool_calls": [tool_call],
-            });
+            let delta = self.tool_delta(Value::Null, Some(json!([tool_call])));
             let mut chunk = self.chunk_json(index, delta, None, None);
             chunk["usage"] = usage.clone().unwrap_or(Value::Null);
             events.push(format!("data: {chunk}\n\n"));
         }
         if logprobs.is_some() {
-            events.push(self.chunk(index, json!({"reasoning_content": null}), logprobs, usage));
+            events.push(self.chunk(
+                index,
+                self.delta_without_reasoning(json!({})),
+                logprobs,
+                usage,
+            ));
         }
         events
     }
@@ -1707,7 +1761,7 @@ impl ChatResponder {
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
-                    self.chunk_json(index, json!({"reasoning_content": null}), None, None);
+                    self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
                 let tool_calls = self.has_tool_calls.contains(&index)
                     && !self
                         .tool_detectors
@@ -1782,6 +1836,21 @@ impl ChatResponder {
             "data: {}\n\n",
             self.chunk_json(index, delta, logprobs, usage)
         )
+    }
+
+    fn tool_delta(&self, content: Value, calls: Option<Value>) -> Value {
+        let mut delta = self.delta_without_reasoning(json!({"role": null, "content": content}));
+        if let Some(calls) = calls {
+            delta["tool_calls"] = calls;
+        }
+        delta
+    }
+
+    fn delta_without_reasoning(&self, mut delta: Value) -> Value {
+        if !self.kimi_messages_stream {
+            delta["reasoning_content"] = Value::Null;
+        }
+        delta
     }
 
     fn chunk_json(
