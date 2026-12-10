@@ -1313,30 +1313,60 @@ class Exl3TieredExpertStore:
                                         st.ram_pool[rslot].copy_(st.gpu_pools[g][gslot], non_blocking=True)
                                         st.gpu_pools[g][gslot].copy_(gbuf, non_blocking=True)
 
-                        # Consume any remaining RAM waves (only during multi-token prefill)
-                        for wave in ram_waves[1:]:
-                            iostream.wait_stream(cstream)
-                            wevs = []
-                            with torch.cuda.stream(iostream):
-                                for si, (eid, rslot) in enumerate(wave):
+                        # Double-buffered ring for any remaining RAM waves (overlaps H2D with prefill GEMM!)
+                        if len(ram_waves) > 1:
+                            ring_pos = 0
+                            remaining_ram = [item for wave in ram_waves[1:] for item in wave]
+                            # Pre-queue first half of ring while compute finishes wave 0
+                            pending_q: List[Tuple[int, int, torch.Tensor, torch.cuda.Event]] = []
+                            for eid, rslot in remaining_ram:
+                                si = ring_pos % s_cap
+                                ring_pos += 1
+                                busy_ev = self._staging_busy_evs[g][si]
+                                if busy_ev is not None:
+                                    iostream.wait_event(busy_ev)
+                                else:
+                                    iostream.wait_stream(cstream)
+                                with torch.cuda.stream(iostream):
                                     gbuf = self._gpu_staging[g][si, :tb]
                                     gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
                                     ev = torch.cuda.Event()
                                     ev.record(iostream)
-                                    wevs.append((eid, gbuf, ev))
-                            for eid, gbuf, ev in wevs:
-                                cstream.wait_event(ev)
-                                s0, s1 = offsets_g[eid]
+                                pending_q.append((eid, si, gbuf, ev))
+                                # Keep up to s_cap // 2 transfers in flight ahead of compute
+                                if len(pending_q) >= max(2, s_cap // 2):
+                                    p_eid, p_si, p_gbuf, p_ev = pending_q.pop(0)
+                                    cstream.wait_event(p_ev)
+                                    s0, s1 = offsets_g[p_eid]
+                                    self._run_expert_on_gpu(
+                                        x_g,
+                                        all_r_g[s0:s1],
+                                        all_w_g[s0:s1],
+                                        st.layout.views_from_flat(p_gbuf),
+                                        ex_norm_g[p_eid],
+                                        rms_norm_eps,
+                                        acc_g,
+                                        gpu_idx=g,
+                                    )
+                                    done_si = torch.cuda.Event()
+                                    done_si.record(cstream)
+                                    self._staging_busy_evs[g][p_si] = done_si
+                            for p_eid, p_si, p_gbuf, p_ev in pending_q:
+                                cstream.wait_event(p_ev)
+                                s0, s1 = offsets_g[p_eid]
                                 self._run_expert_on_gpu(
                                     x_g,
                                     all_r_g[s0:s1],
                                     all_w_g[s0:s1],
-                                    st.layout.views_from_flat(gbuf),
-                                    ex_norm_g[eid],
+                                    st.layout.views_from_flat(p_gbuf),
+                                    ex_norm_g[p_eid],
                                     rms_norm_eps,
                                     acc_g,
                                     gpu_idx=g,
                                 )
+                                done_si = torch.cuda.Event()
+                                done_si.record(cstream)
+                                self._staging_busy_evs[g][p_si] = done_si
 
                         acc_host = self._host_acc_multi[g][:n_tok]
                         acc_host.copy_(acc_g, non_blocking=True)
