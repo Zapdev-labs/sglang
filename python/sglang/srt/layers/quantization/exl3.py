@@ -39,6 +39,7 @@ _EXL3_EXT_CHECKED = False
 _DENSE_SLICE_BYTES = int(os.environ.get("SGLANG_EXL3_DENSE_SLICE_MB", "64")) << 20
 _GEMM_MAX_M = int(os.environ.get("SGLANG_EXL3_GEMM_MAX_M", "16"))
 _XHAD_SCRATCH: Dict[int, torch.Tensor] = {}
+_RECON_SCRATCH: Dict[int, torch.Tensor] = {}
 
 
 def _get_xhad_scratch(device: torch.device, m: int, k: int) -> torch.Tensor:
@@ -49,6 +50,16 @@ def _get_xhad_scratch(device: torch.device, m: int, k: int) -> torch.Tensor:
         buf = torch.empty((max(need, _GEMM_MAX_M * max(k, 8192)),), dtype=torch.float16, device=device)
         _XHAD_SCRATCH[dev_idx] = buf
     return buf[:need].view(m, k)
+
+
+def _get_recon_scratch(device: torch.device, k: int, n: int) -> torch.Tensor:
+    dev_idx = device.index if device.index is not None else 0
+    buf = _RECON_SCRATCH.get(dev_idx)
+    need = k * n
+    if buf is None or buf.numel() < need:
+        buf = torch.empty((need,), dtype=torch.float16, device=device)
+        _RECON_SCRATCH[dev_idx] = buf
+    return buf[:need].view(k, n)
 
 
 def get_exl3_ext():
@@ -151,19 +162,19 @@ def exl3_matmul(
             return out.reshape(*orig_shape[:-1], n)
         return out.to(out_dtype).reshape(*orig_shape[:-1], n)
 
-    # Large-M (prefill) path: Hadamard + sliced reconstruct + cuBLAS GEMM.
+    # Large-M (prefill) path: Hadamard + sliced reconstruct + cuBLAS GEMM (reusing scratch buffers!).
     bits = trellis.shape[2] / EXL3_TILE
-    xh = torch.empty_like(x_fp16)
+    xh = _get_xhad_scratch(x_fp16.device, m, k)
     ext.had_r_128(x_fp16, xh, suh, None, 1.0)
     y = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
 
     max_cols = max(EXL3_BLOCK, (_DENSE_SLICE_BYTES // (2 * k)) // EXL3_BLOCK * EXL3_BLOCK)
     if max_cols >= n:
-        w = torch.empty((k, n), dtype=torch.float16, device=x_fp16.device)
+        w = _get_recon_scratch(x_fp16.device, k, n)
         ext.reconstruct(w, trellis, bits, mcg, mul1)
         torch.mm(xh, w, out=y)
     elif hasattr(ext, "reconstruct_slice"):
-        w = torch.empty((k, max_cols), dtype=torch.float16, device=x_fp16.device)
+        w = _get_recon_scratch(x_fp16.device, k, max_cols)
         for start in range(0, n, max_cols):
             width = min(max_cols, n - start)
             w_view = w if width == max_cols else w[:, :width].contiguous()

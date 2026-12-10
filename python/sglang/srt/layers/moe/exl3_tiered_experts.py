@@ -378,8 +378,8 @@ class Exl3TieredExpertStore:
         max_expert_bytes = max(st.layout.total_bytes for st in self.layers.values())
         one_expert_all_layers = sum(st.layout.total_bytes for st in self.layers.values())
 
-        # Per-GPU staging slots (for RAM->GPU streaming & disk misses across all GPUs in parallel!)
-        self._num_staging_per_gpu = max(4, self.top_k // self.num_gpus + 2)
+        # Per-GPU staging slots (for RAM->GPU streaming & double-buffered prefill ring across all GPUs!)
+        self._num_staging_per_gpu = max(8, self.top_k // self.num_gpus + 4)
         self._num_staging = self._num_staging_per_gpu * self.num_gpus
         pin = self.devices[0].type == "cuda"
         self._gpu_staging = [
@@ -1140,14 +1140,18 @@ class Exl3TieredExpertStore:
             acc_dev.index_add_(0, rows, y * ww.unsqueeze(1))
             return
         h_up = exl3_matmul(
-            x_dev[rows],
+            x_dev.index_select(0, rows),
             views.up_trellis,
             views.up_suh,
             views.up_svh,
             codebook_id=self.codebook_id,
-            out_dtype=x_dev.dtype,
+            out_dtype=torch.float16 if x_dev.is_cuda else x_dev.dtype,
         )
-        h_up = relu2(h_up, fast_math=False)
+        if x_dev.is_cuda:
+            torch.relu_(h_up)
+            h_up.mul_(h_up)
+        else:
+            h_up = relu2(h_up, fast_math=False)
         y = exl3_matmul(
             h_up,
             views.dn_trellis,
@@ -1157,7 +1161,7 @@ class Exl3TieredExpertStore:
             out_dtype=torch.float32,
         )
         y = F.rms_norm(y, (h_dim,), eps=rms_norm_eps) * ex_norm_row
-        acc_dev.index_add_(0, rows, y.to(x_dev.dtype).float() * ww.unsqueeze(1))
+        acc_dev.index_add_(0, rows, y * ww.unsqueeze(1))
 
     def forward_layer_experts(
         self,
