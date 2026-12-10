@@ -418,11 +418,18 @@ class Exl3TieredExpertStore:
             torch.empty((self._scratch_max_m, h_dim), dtype=torch.float16, device=dev)
             for dev in self.devices
         ]
+        # Batched per-GPU decode1 output buffer: up to top_k experts written into [k_g, H] fp16
+        # so we run ONE batched rms_norm + weighted sum per GPU instead of 4 launches/expert!
+        self._scratch_y_batch = [
+            torch.empty((max(self.top_k, 16), h_dim), dtype=torch.float16, device=dev)
+            for dev in self.devices
+        ]
         self._scratch_acc_1tok = [
             torch.empty((1, h_dim), dtype=torch.float32, device=dev)
             for dev in self.devices
         ]
-        # Pinned host staging for cross-GPU activation/partial-sum transfer (avoids 50ms P2P fallback!).
+        # Pinned host staging for cross-GPU activation/partial-sum transfer (avoids 50ms P2P fallback
+        # AND avoids per-layer cudaHostAlloc sync stalls in multi-token / DSpark verify!).
         self._host_x_1tok = torch.empty((1, h_dim), dtype=torch.float16, device="cpu", pin_memory=pin)
         self._gpu_x_1tok = [
             torch.empty((1, h_dim), dtype=torch.float16, device=dev)
@@ -434,6 +441,25 @@ class Exl3TieredExpertStore:
         ]
         self._gpu0_peer_acc_1tok = [
             torch.empty((1, h_dim), dtype=torch.float32, device=self.devices[0])
+            for _ in range(self.num_gpus)
+        ]
+        # Reusable multi-token staging (for DSpark verify m=9, batch decode, and prefill!)
+        self._multi_cap = 32
+        self._host_x_multi = torch.empty((self._multi_cap, h_dim), dtype=torch.float16, device="cpu", pin_memory=pin)
+        self._host_acc_multi = [
+            torch.empty((self._multi_cap, h_dim), dtype=torch.float32, device="cpu", pin_memory=pin)
+            for _ in range(self.num_gpus)
+        ]
+        self._gpu_x_multi = [
+            torch.empty((self._multi_cap, h_dim), dtype=torch.float16, device=dev)
+            for dev in self.devices
+        ]
+        self._gpu_acc_multi = [
+            torch.empty((self._multi_cap, h_dim), dtype=torch.float32, device=dev)
+            for dev in self.devices
+        ]
+        self._gpu0_peer_acc_multi = [
+            torch.empty((self._multi_cap, h_dim), dtype=torch.float32, device=self.devices[0])
             for _ in range(self.num_gpus)
         ]
         self._staging_busy_evs: List[List[Optional[torch.cuda.Event]]] = [
@@ -649,6 +675,76 @@ class Exl3TieredExpertStore:
         st.ram_lru[best_victim] = ram_slot
         return best_gslot
 
+    def _ensure_multi_cap(self, n_tok: int, h_dim: int) -> None:
+        if n_tok <= self._multi_cap:
+            return
+        new_cap = max(n_tok, self._multi_cap * 2)
+        pin = self.devices[0].type == "cuda"
+        self._multi_cap = new_cap
+        self._host_x_multi = torch.empty((new_cap, h_dim), dtype=torch.float16, device="cpu", pin_memory=pin)
+        self._host_acc_multi = [
+            torch.empty((new_cap, h_dim), dtype=torch.float32, device="cpu", pin_memory=pin)
+            for _ in range(self.num_gpus)
+        ]
+        self._gpu_x_multi = [
+            torch.empty((new_cap, h_dim), dtype=torch.float16, device=dev)
+            for dev in self.devices
+        ]
+        self._gpu_acc_multi = [
+            torch.empty((new_cap, h_dim), dtype=torch.float32, device=dev)
+            for dev in self.devices
+        ]
+        self._gpu0_peer_acc_multi = [
+            torch.empty((new_cap, h_dim), dtype=torch.float32, device=self.devices[0])
+            for _ in range(self.num_gpus)
+        ]
+
+    def _run_expert_decode1_gemm_into(
+        self,
+        gpu_idx: int,
+        x_fp16: torch.Tensor,
+        views: ExpertViews,
+        y_out_row: torch.Tensor,
+        ext,
+    ) -> None:
+        """Run up_proj -> relu2 -> down_proj writing directly into y_out_row [1, H] fp16."""
+        x_had = self._scratch_x_had[gpu_idx][:1]
+        h_up = self._scratch_h_up[gpu_idx][:1]
+        h_up_had = self._scratch_h_up_had[gpu_idx][:1]
+        ext.exl3_gemm(
+            x_fp16, views.up_trellis, h_up, views.up_suh, x_had, views.up_svh,
+            -1, self._mcg, self._mul1, 0,
+        )
+        torch.relu_(h_up)
+        h_up.mul_(h_up)
+        ext.exl3_gemm(
+            h_up, views.dn_trellis, y_out_row, views.dn_suh, h_up_had, views.dn_svh,
+            -1, self._mcg, self._mul1, 0,
+        )
+
+    @staticmethod
+    def _finalize_decode1_batch(
+        y_batch: torch.Tensor,
+        eids_done: List[int],
+        ws_done: List[float],
+        ex_norm_g: torch.Tensor,
+        rms_norm_eps: float,
+        acc_g: torch.Tensor,
+    ) -> None:
+        """Single batched rms_norm + per-expert scale + weighted sum for all experts on GPU g."""
+        k_g = len(eids_done)
+        if k_g == 0:
+            acc_g.zero_()
+            return
+        dev = acc_g.device
+        h_dim = y_batch.shape[-1]
+        yb = F.rms_norm(y_batch[:k_g].float(), (h_dim,), eps=rms_norm_eps)
+        idx_t = torch.tensor(eids_done, dtype=torch.long, device=dev)
+        w_t = torch.tensor(ws_done, dtype=torch.float32, device=dev).unsqueeze(1)
+        yb.mul_(ex_norm_g.index_select(0, idx_t))
+        yb.mul_(w_t)
+        torch.sum(yb, dim=0, keepdim=True, out=acc_g)
+
     def _run_expert_decode1_fast(
         self,
         gpu_idx: int,
@@ -805,19 +901,41 @@ class Exl3TieredExpertStore:
                         x_g = self._gpu_x_1tok[g]
                         x_g.copy_(self._host_x_1tok, non_blocking=True)
                         acc_g = self._scratch_acc_1tok[g]
-                        acc_g.zero_()
                         ex_norm_g = st.ex_norm_per_gpu[g]
+                        y_batch_g = self._scratch_y_batch[g]
+                        eids_done: List[int] = []
+                        ws_done: List[float] = []
 
                         for eid, w, views in gpu_work[g]:
-                            self._run_expert_decode1_fast(
-                                g, x_g, w, views, ex_norm_g[eid], rms_norm_eps, acc_g, ext
-                            )
+                            idx = len(eids_done)
+                            if ext is not None and idx < y_batch_g.shape[0]:
+                                self._run_expert_decode1_gemm_into(
+                                    g, x_g, views, y_batch_g[idx : idx + 1], ext
+                                )
+                                eids_done.append(eid)
+                                ws_done.append(w)
+                            else:
+                                if idx == 0:
+                                    acc_g.zero_()
+                                self._run_expert_decode1_fast(
+                                    g, x_g, w, views, ex_norm_g[eid], rms_norm_eps, acc_g, ext
+                                )
 
                         for eid, w, rslot, si, gbuf, ev in ram_evs:
                             cstream.wait_event(ev)
-                            self._run_expert_decode1_fast(
-                                g, x_g, w, st.layout.views_from_flat(gbuf), ex_norm_g[eid], rms_norm_eps, acc_g, ext
-                            )
+                            idx = len(eids_done)
+                            if ext is not None and idx < y_batch_g.shape[0]:
+                                self._run_expert_decode1_gemm_into(
+                                    g, x_g, st.layout.views_from_flat(gbuf), y_batch_g[idx : idx + 1], ext
+                                )
+                                eids_done.append(eid)
+                                ws_done.append(w)
+                            else:
+                                if idx == 0:
+                                    acc_g.zero_()
+                                self._run_expert_decode1_fast(
+                                    g, x_g, w, st.layout.views_from_flat(gbuf), ex_norm_g[eid], rms_norm_eps, acc_g, ext
+                                )
                             done_slot_ev = torch.cuda.Event()
                             done_slot_ev.record(cstream)
                             self._staging_busy_evs[g][si] = done_slot_ev
@@ -841,12 +959,25 @@ class Exl3TieredExpertStore:
                                 ev = torch.cuda.Event()
                                 ev.record(iostream)
                             cstream.wait_event(ev)
-                            self._run_expert_decode1_fast(
-                                g, x_g, w, st.layout.views_from_flat(gbuf), ex_norm_g[eid], rms_norm_eps, acc_g, ext
-                            )
+                            idx = len(eids_done)
+                            if ext is not None and idx < y_batch_g.shape[0]:
+                                self._run_expert_decode1_gemm_into(
+                                    g, x_g, st.layout.views_from_flat(gbuf), y_batch_g[idx : idx + 1], ext
+                                )
+                                eids_done.append(eid)
+                                ws_done.append(w)
+                            else:
+                                self._run_expert_decode1_fast(
+                                    g, x_g, w, st.layout.views_from_flat(gbuf), ex_norm_g[eid], rms_norm_eps, acc_g, ext
+                                )
                             done_slot_ev = torch.cuda.Event()
                             done_slot_ev.record(cstream)
                             self._staging_busy_evs[g][0] = done_slot_ev
+
+                        if eids_done:
+                            self._finalize_decode1_batch(
+                                y_batch_g, eids_done, ws_done, ex_norm_g, rms_norm_eps, acc_g
+                            )
 
                         # Stage 32 KB acc_g -> pinned host (avoids 50ms direct P2P stall!)
                         self._host_acc_1tok[g].copy_(acc_g, non_blocking=True)
@@ -857,21 +988,41 @@ class Exl3TieredExpertStore:
         # 5) SIMULTANEOUSLY ON GPU 0: shared_fn() + GPU 0 resident experts + GPU 0 RAM/disk hits!
         sh_n = shared_fn()
         acc_0 = self._scratch_acc_1tok[0]
-        acc_0.zero_()
         ex_norm_0 = st.ex_norm_per_gpu[0]
         cur_s0 = torch.cuda.current_stream(self.devices[0]) if use_cuda else None
+        y_batch_0 = self._scratch_y_batch[0]
+        eids_done_0: List[int] = []
+        ws_done_0: List[float] = []
 
         for eid, w, views in gpu_work[0]:
-            self._run_expert_decode1_fast(
-                0, x_fp16_0, w, views, ex_norm_0[eid], rms_norm_eps, acc_0, ext
-            )
+            idx = len(eids_done_0)
+            if ext is not None and idx < y_batch_0.shape[0]:
+                self._run_expert_decode1_gemm_into(0, x_fp16_0, views, y_batch_0[idx : idx + 1], ext)
+                eids_done_0.append(eid)
+                ws_done_0.append(w)
+            else:
+                if idx == 0:
+                    acc_0.zero_()
+                self._run_expert_decode1_fast(
+                    0, x_fp16_0, w, views, ex_norm_0[eid], rms_norm_eps, acc_0, ext
+                )
 
         for eid, w, rslot, si, gbuf, ev in first_w0_evs:
             if ev is not None and cur_s0 is not None:
                 cur_s0.wait_event(ev)
-            self._run_expert_decode1_fast(
-                0, x_fp16_0, w, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0, ext
-            )
+            idx = len(eids_done_0)
+            if ext is not None and idx < y_batch_0.shape[0]:
+                self._run_expert_decode1_gemm_into(
+                    0, x_fp16_0, st.layout.views_from_flat(gbuf), y_batch_0[idx : idx + 1], ext
+                )
+                eids_done_0.append(eid)
+                ws_done_0.append(w)
+            else:
+                if idx == 0:
+                    acc_0.zero_()
+                self._run_expert_decode1_fast(
+                    0, x_fp16_0, w, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0, ext
+                )
             if use_cuda and cur_s0 is not None:
                 done_slot_ev = torch.cuda.Event()
                 done_slot_ev.record(cur_s0)
@@ -889,9 +1040,26 @@ class Exl3TieredExpertStore:
         for eid, w, rslot in ram0[self._num_staging_per_gpu :]:
             gbuf = self._gpu_staging[0][0, :tb]
             gbuf.copy_(st.ram_pool[rslot], non_blocking=use_cuda)
-            self._run_expert_decode1_fast(
-                0, x_fp16_0, w, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0, ext
+            idx = len(eids_done_0)
+            if ext is not None and idx < y_batch_0.shape[0]:
+                self._run_expert_decode1_gemm_into(
+                    0, x_fp16_0, st.layout.views_from_flat(gbuf), y_batch_0[idx : idx + 1], ext
+                )
+                eids_done_0.append(eid)
+                ws_done_0.append(w)
+            else:
+                if idx == 0:
+                    acc_0.zero_()
+                self._run_expert_decode1_fast(
+                    0, x_fp16_0, w, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0, ext
+                )
+
+        if eids_done_0:
+            self._finalize_decode1_batch(
+                y_batch_0, eids_done_0, ws_done_0, ex_norm_0, rms_norm_eps, acc_0
             )
+        elif not disk_misses:
+            acc_0.zero_()
 
         if disk_misses:
             s_cap0 = self._num_staging_per_gpu
@@ -951,7 +1119,9 @@ class Exl3TieredExpertStore:
         m = rows.shape[0]
         ext = get_exl3_ext() if x_dev.is_cuda else None
         if ext is not None and 0 < m <= self._scratch_max_m:
-            x_in = x_dev[rows].to(torch.float16).contiguous()
+            x_in = x_dev.index_select(0, rows)
+            if x_in.dtype != torch.float16:
+                x_in = x_in.to(torch.float16)
             x_had = self._scratch_x_had[gpu_idx][:m]
             h_up = self._scratch_h_up[gpu_idx][:m]
             h_up_had = self._scratch_h_up_had[gpu_idx][:m]
@@ -997,6 +1167,7 @@ class Exl3TieredExpertStore:
         ex_norm_scale: torch.Tensor,
         rms_norm_eps: float,
         shared_fn,
+        expert_slices_cpu: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> torch.Tensor:
         """Execute all routed experts across all GPUs in parallel + overlap shared expert on GPU 0."""
         st = self.layers[layer_id]
@@ -1044,20 +1215,16 @@ class Exl3TieredExpertStore:
             )
             ram_work_per_gpu[g].append((eid, ram_slot))
 
-        # 3) Kick off parallel execution on PEER GPUs (1..num_gpus-1) via pinned host staging!
+        # 3) Kick off parallel execution on PEER GPUs (1..num_gpus-1) via reusable pinned host staging!
         peer_partials: List[Tuple[int, torch.Tensor, Optional[torch.cuda.Event]]] = []
+        x_fp16_0 = x.to(torch.float16).contiguous() if use_cuda else x
         if use_cuda and self.num_gpus > 1:
-            # Copy x once to pinned CPU + stage all peer (rows, ww) slices on CPU once (avoids 50ms P2P!)
-            x_host = torch.empty_like(x, device="cpu", pin_memory=True)
-            x_host.copy_(x, non_blocking=False)
-            peer_slices_cpu: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-            for g in range(1, self.num_gpus):
-                for eid, _ in gpu_work[g]:
-                    r0, w0 = expert_slices[eid]
-                    peer_slices_cpu[eid] = (r0.cpu(), w0.cpu())
-                for eid, _ in ram_work_per_gpu[g]:
-                    r0, w0 = expert_slices[eid]
-                    peer_slices_cpu[eid] = (r0.cpu(), w0.cpu())
+            self._ensure_multi_cap(n_tok, h_dim)
+            main_stream = torch.cuda.current_stream(self.devices[0])
+            x_host = self._host_x_multi[:n_tok]
+            x_host.copy_(x_fp16_0, non_blocking=True)
+            ready_x_ev = torch.cuda.Event()
+            ready_x_ev.record(main_stream)
 
             for g in range(1, self.num_gpus):
                 if not gpu_work[g] and not ram_work_per_gpu[g]:
@@ -1065,6 +1232,27 @@ class Exl3TieredExpertStore:
                 dev = self.devices[g]
                 cstream = self._compute_streams[g]
                 iostream = self._io_streams[g]
+
+                # Pack ALL rows & weights for GPU g into 1 contiguous CPU tensor -> 1 H2D copy!
+                g_eids = [eid for eid, _ in gpu_work[g]] + [eid for eid, _ in ram_work_per_gpu[g]]
+                r_parts = []
+                w_parts = []
+                offsets_g: Dict[int, Tuple[int, int]] = {}
+                cur_off = 0
+                for eid in g_eids:
+                    if expert_slices_cpu is not None:
+                        rc, wc = expert_slices_cpu[eid]
+                    else:
+                        r0, w0 = expert_slices[eid]
+                        rc, wc = r0.cpu(), w0.cpu()
+                    r_parts.append(rc)
+                    w_parts.append(wc)
+                    ln = rc.shape[0]
+                    offsets_g[eid] = (cur_off, cur_off + ln)
+                    cur_off += ln
+                all_r_cpu = torch.cat(r_parts, dim=0)
+                all_w_cpu = torch.cat(w_parts, dim=0)
+
                 with torch.cuda.device(dev):
                     ram_items = ram_work_per_gpu[g]
                     s_cap = self._num_staging_per_gpu
@@ -1079,17 +1267,22 @@ class Exl3TieredExpertStore:
                                 ev.record(iostream)
                                 first_wave_evs.append((eid, rslot, gbuf, ev))
 
+                    cstream.wait_event(ready_x_ev)
                     with torch.cuda.stream(cstream):
-                        x_g = x_host.to(dev, non_blocking=True)
-                        acc_g = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=dev)
+                        x_g = self._gpu_x_multi[g][:n_tok]
+                        x_g.copy_(x_host, non_blocking=True)
+                        all_r_g = all_r_cpu.to(dev, non_blocking=True)
+                        all_w_g = all_w_cpu.to(dev, non_blocking=True)
+                        acc_g = self._gpu_acc_multi[g][:n_tok]
+                        acc_g.zero_()
                         ex_norm_g = st.ex_norm_per_gpu[g]
 
                         for eid, views in gpu_work[g]:
-                            rc, wc = peer_slices_cpu[eid]
+                            s0, s1 = offsets_g[eid]
                             self._run_expert_on_gpu(
                                 x_g,
-                                rc.to(dev, non_blocking=True),
-                                wc.to(dev, non_blocking=True),
+                                all_r_g[s0:s1],
+                                all_w_g[s0:s1],
                                 views,
                                 ex_norm_g[eid],
                                 rms_norm_eps,
@@ -1100,11 +1293,11 @@ class Exl3TieredExpertStore:
                         # Consume wave 0 of RAM hits
                         for eid, rslot, gbuf, ev in first_wave_evs:
                             cstream.wait_event(ev)
-                            rc, wc = peer_slices_cpu[eid]
+                            s0, s1 = offsets_g[eid]
                             self._run_expert_on_gpu(
                                 x_g,
-                                rc.to(dev, non_blocking=True),
-                                wc.to(dev, non_blocking=True),
+                                all_r_g[s0:s1],
+                                all_w_g[s0:s1],
                                 st.layout.views_from_flat(gbuf),
                                 ex_norm_g[eid],
                                 rms_norm_eps,
@@ -1133,11 +1326,11 @@ class Exl3TieredExpertStore:
                                     wevs.append((eid, gbuf, ev))
                             for eid, gbuf, ev in wevs:
                                 cstream.wait_event(ev)
-                                rc, wc = peer_slices_cpu[eid]
+                                s0, s1 = offsets_g[eid]
                                 self._run_expert_on_gpu(
                                     x_g,
-                                    rc.to(dev, non_blocking=True),
-                                    wc.to(dev, non_blocking=True),
+                                    all_r_g[s0:s1],
+                                    all_w_g[s0:s1],
                                     st.layout.views_from_flat(gbuf),
                                     ex_norm_g[eid],
                                     rms_norm_eps,
@@ -1145,7 +1338,7 @@ class Exl3TieredExpertStore:
                                     gpu_idx=g,
                                 )
 
-                        acc_host = torch.empty((n_tok, h_dim), dtype=torch.float32, device="cpu", pin_memory=True)
+                        acc_host = self._host_acc_multi[g][:n_tok]
                         acc_host.copy_(acc_g, non_blocking=True)
                         done_ev = torch.cuda.Event()
                         done_ev.record(cstream)
@@ -1241,12 +1434,14 @@ class Exl3TieredExpertStore:
                     if self.fadv_dontneed and span > 0:
                         self._fadv_executor.submit(self._drop_page_cache, st.fd, min_off, span)
 
-        # 6) Reduce tiny partial sums [N, H] from peer GPUs 1..3 back to GPU 0!
+        # 6) Reduce tiny partial sums [N, H] from peer GPUs 1..3 back to GPU 0 via reusable staging!
         if peer_partials:
             cur_s0 = torch.cuda.current_stream(self.devices[0])
-            for g, acc_g, done_ev in peer_partials:
+            for g, acc_host, done_ev in peer_partials:
                 cur_s0.wait_event(done_ev)
-                acc_0.add_(acc_g.to(self.devices[0], non_blocking=True))
+                tmp = self._gpu0_peer_acc_multi[g][:n_tok]
+                tmp.copy_(acc_host, non_blocking=True)
+                acc_0.add_(tmp)
 
         now = time.monotonic()
         if now - self._last_log_t >= 15.0:

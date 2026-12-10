@@ -507,10 +507,14 @@ class ErgoMoEFeedForward(nn.Module):
 
         es_list = unique_es.tolist()
         counts_list = counts.tolist()
+        tok_s_cpu = tok_s.cpu() if x.is_cuda else tok_s
+        w_s_cpu = w_s.cpu() if x.is_cuda else w_s
         expert_slices = {}
+        expert_slices_cpu = {}
         start = 0
         for e, c in zip(es_list, counts_list):
             expert_slices[e] = (tok_s[start : start + c], w_s[start : start + c])
+            expert_slices_cpu[e] = (tok_s_cpu[start : start + c], w_s_cpu[start : start + c])
             start += c
 
         return store.forward_layer_experts(
@@ -520,6 +524,7 @@ class ErgoMoEFeedForward(nn.Module):
             ex_norm_scale=self.expert_output_norm.scale,
             rms_norm_eps=self.rms_norm_eps,
             shared_fn=_run_shared,
+            expert_slices_cpu=expert_slices_cpu,
         )
 
     def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
