@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""3-tier (GPU VRAM -> Exclusive Pinned RAM Victim Cache -> Chunked Zero-Copy NVMe/Storage)
-EXL3 routed-expert store for Ergo (`ergoq-1`).
+"""Multi-GPU 3-tier (Multi-GPU VRAM -> Exclusive Pinned RAM -> Chunked Zero-Copy Storage)
+EXL3 routed-expert engine for Ergo.
 
-Optimizations:
-- Zero-copy `libc.pread` directly into pinned host tensors (no Python `bytes` allocs, no memcpy, GIL-free).
-- 4 MiB chunked parallel reads across `io_threads` (default 16) to saturate high-latency networked
-  storage (e.g. Runpod Vast/NFS) and NVMe even when only 2-4 experts miss in a layer.
-- Exclusive Tier-2 Pinned RAM victim cache: GPU evictions demote D2H into pinned RAM instead of
-  duplicating GPU-resident experts, nearly doubling unique cached experts.
-- `POSIX_FADV_DONTNEED` after reads to prevent Linux page-cache OOM in 50 GB RAM containers.
-- Wave-safe prefill and compute-I/O overlap with Ergo's shared expert.
+Designed to scale seamlessly from 1x A40 (48 GB) to 4x/8x A40 (192-384 GB VRAM + 200+ GB RAM):
+- On 4x A40 with Ergo 2.2 bpw (254.7 GiB routed experts):
+    * GPU 0 holds ~16 GiB expert VRAM + resident attention/shared/head + KV cache.
+    * Peer GPUs 1..3 each hold ~42 GiB expert VRAM (total ~142 GiB = 142/256 experts/layer in VRAM!).
+    * Pinned System RAM holds the remaining ~114/256 experts/layer (~113 GiB) -> ZERO DISK I/O!
+    * Parallel 4-GPU expert execution: broadcasts tiny activations (16 KB/token), runs each GPU's
+      resident experts simultaneously on per-GPU CUDA streams, streams any RAM-resident experts
+      across all 4 PCIe Gen4 links in parallel (40-60 GB/s aggregate), and reduces partial sums!
+- On 1x A40: automatically degrades to single-GPU 3-tier VRAM -> Exclusive RAM -> 8 MiB chunked pread.
 """
 from __future__ import annotations
 
@@ -20,19 +21,23 @@ import json
 import logging
 import os
 import struct
-import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
-from sglang.srt.layers.quantization.exl3 import CODEBOOK_MUL1, CODEBOOK_NAME_TO_ID
+from sglang.kernels.ops.activation.activation import relu2
+from sglang.srt.layers.quantization.exl3 import (
+    CODEBOOK_MUL1,
+    CODEBOOK_NAME_TO_ID,
+    exl3_matmul,
+)
 
 logger = logging.getLogger(__name__)
 
-# Load libc.pread once for zero-copy, GIL-releasing reads directly into pinned tensor memory.
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
 _LIBC.pread.restype = ctypes.c_ssize_t
@@ -40,9 +45,22 @@ _LIBC.pread.restype = ctypes.c_ssize_t
 _READ_CHUNK_BYTES = int(os.environ.get("SGLANG_EXL3_READ_CHUNK_MB", "8")) << 20
 
 
+def _detect_cgroup_ram_bytes() -> Optional[int]:
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            val = open(p).read().strip()
+            if val.isdigit():
+                n = int(val)
+                if 0 < n < (1 << 50):
+                    return n
+        except OSError:
+            continue
+    return None
+
+
 @dataclass(frozen=True)
 class _TensorSlice:
-    offset: int  # absolute file byte offset
+    offset: int
     nbytes: int
     shape: Tuple[int, ...]
 
@@ -116,12 +134,10 @@ def _parse_safetensors_header(path: str) -> Tuple[int, Dict[str, dict]]:
             raise ValueError(f"Truncated safetensors file: {path}")
         header_len = struct.unpack("<Q", header_len_bytes)[0]
         header = json.loads(f.read(header_len).decode("utf-8"))
-    data_start = 8 + header_len
-    return data_start, header
+    return 8 + header_len, header
 
 
 def _pread_into_ptr(fd: int, dst_ptr: int, file_offset: int, nbytes: int) -> None:
-    """Zero-copy, GIL-releasing pread directly into raw memory pointer."""
     done = 0
     while done < nbytes:
         rc = _LIBC.pread(fd, ctypes.c_void_p(dst_ptr + done), nbytes - done, file_offset + done)
@@ -134,7 +150,7 @@ def _pread_into_ptr(fd: int, dst_ptr: int, file_offset: int, nbytes: int) -> Non
 
 
 class _LayerTierState:
-    """Per-layer disk index + Tier-1 GPU LRU cache + Exclusive Tier-2 pinned RAM victim cache."""
+    """Per-layer disk index + Multi-GPU VRAM pools + Exclusive Pinned RAM pool."""
 
     def __init__(
         self,
@@ -143,114 +159,55 @@ class _LayerTierState:
         fd: int,
         entries: List[_ExpertDiskEntry],
         layout: _LayerExpertLayout,
+        num_gpus: int,
     ) -> None:
         self.layer_id = layer_id
         self.file_path = file_path
         self.fd = fd
         self.entries = entries
         self.layout = layout
-
-        # Tier-1 GPU cache: pre-allocated [num_gpu_slots, total_bytes] uint8
-        self.gpu_pool: Optional[torch.Tensor] = None
-        self.gpu_views: List[ExpertViews] = []
-        self.gpu_lru: OrderedDict[int, int] = OrderedDict()  # expert_id -> slot_idx
-        self.gpu_free_slots: List[int] = []
+        self.num_gpus = num_gpus
         self.hit_counts: List[int] = [0] * len(entries)
 
-        # Tier-2 Exclusive Pinned RAM victim cache: pre-allocated [num_ram_slots, total_bytes] uint8
+        # Per-GPU VRAM pools: gpu_idx -> [slots, total_bytes] uint8
+        self.gpu_pools: List[Optional[torch.Tensor]] = [None] * num_gpus
+        self.gpu_views: List[List[ExpertViews]] = [[] for _ in range(num_gpus)]
+        self.gpu_lrus: List[OrderedDict[int, int]] = [OrderedDict() for _ in range(num_gpus)]
+        self.gpu_free_slots: List[List[int]] = [[] for _ in range(num_gpus)]
+        # Fast O(1) lookup: expert_id -> (gpu_idx, slot_idx)
+        self.expert_gpu_loc: Dict[int, Tuple[int, int]] = {}
+
+        # Tier-2 Exclusive Pinned RAM pool
         self.ram_pool: Optional[torch.Tensor] = None
-        self.ram_lru: OrderedDict[int, int] = OrderedDict()  # expert_id -> slot_idx
+        self.ram_lru: OrderedDict[int, int] = OrderedDict()
         self.ram_free_slots: List[int] = []
+
+        # Replicated expert_output_norm.scale per GPU (512 MB total across 63 layers)
+        self.ex_norm_per_gpu: List[Optional[torch.Tensor]] = [None] * num_gpus
 
     def allocate_caches(
         self,
-        num_gpu_slots: int,
+        gpu_slots_per_dev: List[int],
         num_ram_slots: int,
-        device: torch.device,
+        devices: List[torch.device],
     ) -> None:
         tb = self.layout.total_bytes
-        if num_gpu_slots > 0:
-            self.gpu_pool = torch.empty(
-                (num_gpu_slots, tb), dtype=torch.uint8, device=device
-            )
-            self.gpu_views = [
-                self.layout.views_from_flat(self.gpu_pool[i])
-                for i in range(num_gpu_slots)
-            ]
-            self.gpu_free_slots = list(range(num_gpu_slots - 1, -1, -1))
+        for g, (slots, dev) in enumerate(zip(gpu_slots_per_dev, devices)):
+            if slots > 0:
+                pool = torch.empty((slots, tb), dtype=torch.uint8, device=dev)
+                self.gpu_pools[g] = pool
+                self.gpu_views[g] = [self.layout.views_from_flat(pool[i]) for i in range(slots)]
+                self.gpu_free_slots[g] = list(range(slots - 1, -1, -1))
         if num_ram_slots > 0:
-            pin = device.type == "cuda"
+            pin = devices[0].type == "cuda"
             self.ram_pool = torch.empty(
                 (num_ram_slots, tb), dtype=torch.uint8, device="cpu", pin_memory=pin
             )
             self.ram_free_slots = list(range(num_ram_slots - 1, -1, -1))
 
 
-class PreparedLayerExperts:
-    """Handle for async-fetched experts of one MoE layer wave."""
-
-    def __init__(
-        self,
-        store: "Exl3TieredExpertStore",
-        layer_id: int,
-        gpu_hits: Dict[int, ExpertViews],
-        ram_pending: List[Tuple[int, ExpertViews, Optional[torch.cuda.Event]]],
-        nvme_items: List[Tuple[int, ExpertViews, torch.Tensor, torch.Tensor, List[concurrent.futures.Future], int, int]],
-    ) -> None:
-        self.store = store
-        self.layer_id = layer_id
-        self.gpu_hits = gpu_hits
-        self.ram_pending = ram_pending
-        self.nvme_items = nvme_items
-
-    def iter_ready_experts(self):
-        """Yield `(expert_id, ExpertViews)` in fastest-ready order: GPU hits -> RAM hits -> NVMe misses."""
-        for eid, views in self.gpu_hits.items():
-            yield eid, views
-
-        use_cuda = self.store.device.type == "cuda"
-        cur_stream = torch.cuda.current_stream(self.store.device) if use_cuda else None
-        io_stream = self.store._io_stream
-
-        for eid, views, ev in self.ram_pending:
-            if ev is not None and cur_stream is not None:
-                cur_stream.wait_event(ev)
-            yield eid, views
-
-        if self.nvme_items:
-            st = self.store.layers[self.layer_id]
-            # Wait for each expert's chunk futures; fire H2D immediately once all chunks of an expert finish.
-            # Track remaining chunks per expert so whichever expert finishes all its chunks first runs first!
-            fut_to_idx: Dict[concurrent.futures.Future, int] = {}
-            remaining = [len(item[4]) for item in self.nvme_items]
-            for idx, item in enumerate(self.nvme_items):
-                for fut in item[4]:
-                    fut_to_idx[fut] = idx
-
-            for fut in concurrent.futures.as_completed(fut_to_idx):
-                fut.result()  # raise if read error
-                idx = fut_to_idx[fut]
-                remaining[idx] -= 1
-                if remaining[idx] == 0:
-                    eid, gpu_views, host_buf, gpu_buf, _futs, min_off, span = self.nvme_items[idx]
-                    if use_cuda and io_stream is not None and cur_stream is not None:
-                        with torch.cuda.stream(io_stream):
-                            gpu_buf.copy_(host_buf, non_blocking=True)
-                            ev = torch.cuda.Event()
-                            ev.record(io_stream)
-                        cur_stream.wait_event(ev)
-                    else:
-                        gpu_buf.copy_(host_buf)
-                    if self.store.fadv_dontneed and span > 0 and hasattr(os, "posix_fadvise"):
-                        # Async page-cache drop off the critical path
-                        self.store._fadv_executor.submit(
-                            self.store._drop_page_cache, st.fd, min_off, span
-                        )
-                    yield eid, gpu_views
-
-
 class Exl3TieredExpertStore:
-    """Global 3-tier EXL3 routed-expert cache & streaming manager for Ergo `ergoq-1`."""
+    """Multi-GPU 3-tier EXL3 routed-expert cache & parallel execution engine for Ergo."""
 
     def __init__(
         self,
@@ -274,26 +231,54 @@ class Exl3TieredExpertStore:
         self.codebook_id = CODEBOOK_NAME_TO_ID.get(codebook, CODEBOOK_MUL1)
         self.fadv_dontneed = os.environ.get("SGLANG_EXL3_FADV_DONTNEED", "1") == "1"
 
+        # Detect all available GPUs (supports 1x, 2x, 4x, 8x A40 seamlessly!)
+        if device.type == "cuda":
+            avail_gpus = torch.cuda.device_count()
+            req_gpus = int(os.environ.get("SGLANG_EXL3_NUM_GPUS", str(avail_gpus)))
+            self.num_gpus = max(1, min(avail_gpus, req_gpus))
+            self.devices = [torch.device(f"cuda:{i}") for i in range(self.num_gpus)]
+        else:
+            self.num_gpus = 1
+            self.devices = [device]
+
         if gpu_cache_gb is None:
             gpu_cache_gb = float(
                 os.environ.get(
                     "SGLANG_EXL3_GPU_CACHE_GB",
-                    "23.0" if device.type == "cuda" else "0.0",
+                    "16.0" if device.type == "cuda" else "0.0",
                 )
             )
+        peer_gpu_cache_gb = float(os.environ.get("SGLANG_EXL3_PEER_GPU_CACHE_GB", "42.0"))
+
         if ram_cache_gb is None:
-            ram_cache_gb = float(os.environ.get("SGLANG_EXL3_RAM_CACHE_GB", "18.0"))
+            env_ram = os.environ.get("SGLANG_EXL3_RAM_CACHE_GB")
+            if env_ram is not None:
+                ram_cache_gb = float(env_ram)
+            else:
+                cg = _detect_cgroup_ram_bytes()
+                if cg is not None:
+                    # Leave 28 GiB headroom for OS, Python, SGLang processes, and 4 GiB CPU embeddings.
+                    ram_cache_gb = max(16.0, (cg / (1024**3)) - 28.0)
+                else:
+                    ram_cache_gb = 18.0
+
         if io_threads is None:
             io_threads = int(os.environ.get("SGLANG_EXL3_IO_THREADS", "16"))
 
-        self.gpu_cache_bytes = int(max(0.0, gpu_cache_gb) * (1024**3))
+        self.gpu0_cache_bytes = int(max(0.0, gpu_cache_gb) * (1024**3))
+        self.peer_gpu_cache_bytes = int(max(0.0, peer_gpu_cache_gb) * (1024**3))
         self.ram_cache_bytes = int(max(0.0, ram_cache_gb) * (1024**3))
         self.io_threads = max(1, io_threads)
 
         self.layers: Dict[int, _LayerTierState] = {}
-        self._io_stream = (
-            torch.cuda.Stream(device=device) if device.type == "cuda" else None
-        )
+        self._io_streams = [
+            torch.cuda.Stream(device=d) if d.type == "cuda" else None
+            for d in self.devices
+        ]
+        self._compute_streams = [
+            torch.cuda.Stream(device=d) if d.type == "cuda" else None
+            for d in self.devices
+        ]
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.io_threads, thread_name_prefix="exl3-io"
         )
@@ -310,12 +295,16 @@ class Exl3TieredExpertStore:
 
         self._index_checkpoint()
         self._allocate_pools()
+
+        preload_default = "1" if self.num_gpus > 1 else "0"
+        if os.environ.get("SGLANG_EXL3_PRELOAD", preload_default) == "1":
+            self.preload_all_experts()
+
         atexit.register(self.close)
 
     def _index_checkpoint(self) -> None:
         t0 = time.monotonic()
         for lid in range(self.num_dense_blocks, self.num_hidden_layers):
-            # Support both `ergoq-1` (`layer-NNN.safetensors`) and HF-sharded (`model-{lid+2:05d}-of-00066.safetensors`)
             fpath = os.path.join(self.model_dir, f"layer-{lid:03d}.safetensors")
             if not os.path.isfile(fpath):
                 fpath = os.path.join(
@@ -329,7 +318,6 @@ class Exl3TieredExpertStore:
             fd = os.open(fpath, os.O_RDONLY)
             entries: List[_ExpertDiskEntry] = []
             pfx = f"layers.{lid}.feed_forward."
-            # Auto-detect key layout: `up_proj.{e}.*` (ergoq-1) vs `experts.{e}.up_proj.*` (SourceHat)
             use_experts_prefix = f"{pfx}experts.0.up_proj.trellis" in header
             for e in range(self.num_experts):
                 def _get(key: str) -> _TensorSlice:
@@ -361,17 +349,20 @@ class Exl3TieredExpertStore:
                     )
                 )
             layout = _LayerExpertLayout(entries[0])
-            self.layers[lid] = _LayerTierState(lid, fpath, fd, entries, layout)
+            self.layers[lid] = _LayerTierState(
+                lid, fpath, fd, entries, layout, self.num_gpus
+            )
 
         elapsed = (time.monotonic() - t0) * 1000.0
         total_disk_gb = sum(
             st.layout.total_bytes * self.num_experts for st in self.layers.values()
         ) / (1024**3)
         logger.info(
-            "EXL3 indexed %d MoE layers (%d experts, %.1f GiB on disk) in %.1f ms",
+            "EXL3 indexed %d MoE layers (%d experts, %.1f GiB on disk) across %d GPU(s) in %.1f ms",
             len(self.layers),
             len(self.layers) * self.num_experts,
             total_disk_gb,
+            self.num_gpus,
             elapsed,
         )
 
@@ -381,12 +372,18 @@ class Exl3TieredExpertStore:
         max_expert_bytes = max(st.layout.total_bytes for st in self.layers.values())
         one_expert_all_layers = sum(st.layout.total_bytes for st in self.layers.values())
 
-        # Shared staging pool (top_k slots) for wave streaming & zero-copy bounce buffers.
-        self._num_staging = max(self.top_k, 8)
-        pin = self.device.type == "cuda"
-        self._gpu_staging = torch.empty(
-            (self._num_staging, max_expert_bytes), dtype=torch.uint8, device=self.device
-        )
+        # Per-GPU staging slots (for RAM->GPU streaming & disk misses across all GPUs in parallel!)
+        self._num_staging_per_gpu = max(4, self.top_k // self.num_gpus + 2)
+        self._num_staging = self._num_staging_per_gpu * self.num_gpus
+        pin = self.devices[0].type == "cuda"
+        self._gpu_staging = [
+            torch.empty(
+                (self._num_staging_per_gpu, max_expert_bytes),
+                dtype=torch.uint8,
+                device=dev,
+            )
+            for dev in self.devices
+        ]
         self._host_bounce = torch.empty(
             (self._num_staging, max_expert_bytes),
             dtype=torch.uint8,
@@ -394,74 +391,58 @@ class Exl3TieredExpertStore:
             pin_memory=pin,
         )
 
-        gpu_slots = (
-            min(self.num_experts, self.gpu_cache_bytes // one_expert_all_layers)
+        # Compute per-GPU slots/layer, capped so total GPU slots <= num_experts.
+        gpu_slots_per_dev: List[int] = []
+        remaining_experts = self.num_experts
+        for g in range(self.num_gpus):
+            budget = self.gpu0_cache_bytes if g == 0 else self.peer_gpu_cache_bytes
+            slots = min(remaining_experts, budget // one_expert_all_layers) if one_expert_all_layers > 0 else 0
+            gpu_slots_per_dev.append(slots)
+            remaining_experts -= slots
+
+        # Exclusive RAM slots: only need at most `remaining_experts`!
+        ram_slots = (
+            min(remaining_experts, self.ram_cache_bytes // one_expert_all_layers)
             if one_expert_all_layers > 0
             else 0
         )
-        ram_slots = (
-            min(self.num_experts, self.ram_cache_bytes // one_expert_all_layers)
-            if one_expert_all_layers > 0
-            else 0
+
+        self.total_gpu_slots_per_layer = sum(gpu_slots_per_dev)
+        self.ram_slots_per_layer = ram_slots
+        self.all_experts_in_memory = (
+            self.total_gpu_slots_per_layer + self.ram_slots_per_layer >= self.num_experts
         )
 
         for st in self.layers.values():
-            st.allocate_caches(gpu_slots, ram_slots, self.device)
+            st.allocate_caches(gpu_slots_per_dev, ram_slots, self.devices)
 
-        actual_gpu_gb = (
-            gpu_slots * one_expert_all_layers + self._gpu_staging.nbytes
-        ) / (1024**3)
+        gpu_gb_list = [
+            (s * one_expert_all_layers + self._gpu_staging[g].nbytes) / (1024**3)
+            for g, s in enumerate(gpu_slots_per_dev)
+        ]
         actual_ram_gb = (
             ram_slots * one_expert_all_layers + self._host_bounce.nbytes
         ) / (1024**3)
         logger.info(
-            "EXL3 exclusive 3-tier cache: GPU=%d slots/layer (%.2f GiB), "
-            "Exclusive RAM=%d slots/layer (%.2f GiB), total=%d cached/layer, "
-            "IO threads=%d, chunk=%dMiB, fadv_dontneed=%s",
-            gpu_slots,
-            actual_gpu_gb,
+            "EXL3 multi-GPU cache: %d GPUs slots/layer=%s (GiB=%s), "
+            "Exclusive RAM=%d slots/layer (%.2f GiB), coverage=%d/%d (zero_disk=%s)",
+            self.num_gpus,
+            gpu_slots_per_dev,
+            [round(x, 2) for x in gpu_gb_list],
             ram_slots,
             actual_ram_gb,
-            gpu_slots + ram_slots,
-            self.io_threads,
-            _READ_CHUNK_BYTES >> 20,
-            self.fadv_dontneed,
+            self.total_gpu_slots_per_layer + ram_slots,
+            self.num_experts,
+            self.all_experts_in_memory,
         )
 
-    def _acquire_ram_slot(
-        self, st: _LayerTierState, expert_id: int, pinned_ids: set[int]
-    ) -> Optional[int]:
-        if st.ram_pool is None:
-            return None
-        if expert_id in st.ram_lru:
-            st.ram_lru.move_to_end(expert_id)
-            return st.ram_lru[expert_id]
-        if st.ram_free_slots:
-            slot = st.ram_free_slots.pop()
-            st.ram_lru[expert_id] = slot
-            return slot
-        best_victim = None
-        best_slot = None
-        best_cnt = 1 << 60
-        checked = 0
-        for victim_id, slot in st.ram_lru.items():
-            if victim_id in pinned_ids:
-                continue
-            cnt = st.hit_counts[victim_id]
-            if cnt < best_cnt:
-                best_cnt = cnt
-                best_victim = victim_id
-                best_slot = slot
-            checked += 1
-            if checked >= 4:
-                break
-        if best_victim is not None and best_slot is not None:
-            if st.hit_counts[expert_id] < best_cnt:
-                return None
-            del st.ram_lru[best_victim]
-            st.ram_lru[expert_id] = best_slot
-            return best_slot
-        return None
+    def register_layer_expert_norm(self, layer_id: int, scale: torch.Tensor) -> None:
+        """Replicate small expert_output_norm.scale [E, H] to all peer GPUs for local reduction."""
+        st = self.layers.get(layer_id)
+        if st is None:
+            return
+        for g, dev in enumerate(self.devices):
+            st.ex_norm_per_gpu[g] = scale if g == 0 else scale.to(device=dev).contiguous()
 
     @staticmethod
     def _drop_page_cache(fd: int, offset: int, length: int) -> None:
@@ -470,64 +451,14 @@ class Exl3TieredExpertStore:
         except OSError:
             pass
 
-    def _acquire_gpu_slot_with_demotion(
-        self, st: _LayerTierState, expert_id: int, pinned_ids: set[int]
-    ) -> Optional[int]:
-        """Allocate or evict a GPU slot (LFU-admission + 4-way LFU-LRU), demoting victim to RAM."""
-        if st.gpu_pool is None:
-            return None
-        if st.gpu_free_slots:
-            slot = st.gpu_free_slots.pop()
-            st.gpu_lru[expert_id] = slot
-            return slot
-        # Sample up to 4 oldest non-pinned candidates and find the lowest-frequency victim.
-        best_victim = None
-        best_slot = None
-        best_cnt = 1 << 60
-        checked = 0
-        for victim_id, slot in st.gpu_lru.items():
-            if victim_id in pinned_ids:
-                continue
-            cnt = st.hit_counts[victim_id]
-            if cnt < best_cnt:
-                best_cnt = cnt
-                best_victim = victim_id
-                best_slot = slot
-            checked += 1
-            if checked >= 4:
-                break
-        # Admission guard: do not let a cold/1-hit expert evict a proven hotter expert!
-        if best_victim is not None and best_slot is not None:
-            if st.hit_counts[expert_id] < best_cnt:
-                return None
-            del st.gpu_lru[best_victim]
-            if st.ram_pool is not None and best_victim not in st.ram_lru:
-                ram_slot = self._acquire_ram_slot(st, best_victim, pinned_ids)
-                if ram_slot is not None:
-                    if self.device.type == "cuda" and self._io_stream is not None:
-                        with torch.cuda.stream(self._io_stream):
-                            st.ram_pool[ram_slot].copy_(
-                                st.gpu_pool[best_slot], non_blocking=True
-                            )
-                    else:
-                        st.ram_pool[ram_slot].copy_(st.gpu_pool[best_slot])
-            st.gpu_lru[expert_id] = best_slot
-            return best_slot
-        return None
-
-    def _submit_chunked_expert_read(
+    def _read_expert_sync(
         self, st: _LayerTierState, expert_id: int, host_flat: torch.Tensor
-    ) -> Tuple[List[concurrent.futures.Future], int, int]:
-        """Submit 4 MiB parallel zero-copy libc.pread tasks for one expert."""
+    ) -> Tuple[int, int]:
         entry = st.entries[expert_id]
         base_ptr = host_flat.data_ptr()
         fd = st.fd
-        futs: List[concurrent.futures.Future] = []
         min_off = entry.up_trellis.offset
         max_end = 0
-
-        # Group tiny scale vectors (suh/svh) into one small task; split large trellis tensors into 4 MiB chunks.
-        small_ops: List[Tuple[int, int, int]] = []
         for name, ts in (
             ("up_trellis", entry.up_trellis),
             ("up_suh", entry.up_suh),
@@ -537,137 +468,423 @@ class Exl3TieredExpertStore:
             ("dn_svh", entry.dn_svh),
         ):
             dst_off, nbytes = st.layout._by_name[name]
+            _pread_into_ptr(fd, base_ptr + dst_off, ts.offset, nbytes)
             if ts.offset < min_off:
                 min_off = ts.offset
             if ts.offset + nbytes > max_end:
                 max_end = ts.offset + nbytes
+        return min_off, max_end - min_off
 
-            if nbytes <= _READ_CHUNK_BYTES // 4:
-                small_ops.append((base_ptr + dst_off, ts.offset, nbytes))
-            else:
-                for off in range(0, nbytes, _READ_CHUNK_BYTES):
-                    clen = min(_READ_CHUNK_BYTES, nbytes - off)
-                    futs.append(
-                        self._executor.submit(
-                            _pread_into_ptr,
-                            fd,
-                            base_ptr + dst_off + off,
-                            ts.offset + off,
-                            clen,
-                        )
+    def preload_all_experts(self) -> None:
+        """Parallel preload of all experts into Multi-GPU VRAM + Exclusive Pinned RAM at startup."""
+        t0 = time.monotonic()
+        total_loaded = 0
+        total_bytes = 0
+        use_cuda = self.devices[0].type == "cuda"
+
+        for lid in sorted(self.layers.keys()):
+            st = self.layers[lid]
+            tb = st.layout.total_bytes
+            # Build target assignment: fill GPU 0..N-1 slots first, then Exclusive RAM slots.
+            assignments: List[Tuple[int, str, int, int]] = []  # (eid, kind, gpu_idx, slot)
+            eid = 0
+            for g in range(self.num_gpus):
+                while st.gpu_free_slots[g] and eid < self.num_experts:
+                    slot = st.gpu_free_slots[g].pop()
+                    assignments.append((eid, "gpu", g, slot))
+                    eid += 1
+            while st.ram_free_slots and eid < self.num_experts:
+                slot = st.ram_free_slots.pop()
+                assignments.append((eid, "ram", -1, slot))
+                eid += 1
+
+            # Read RAM-targeted experts directly into pinned ram_pool in parallel!
+            ram_futs = []
+            for e, kind, g, slot in assignments:
+                if kind == "ram":
+                    st.ram_lru[e] = slot
+                    ram_futs.append(
+                        self._executor.submit(self._read_expert_sync, st, e, st.ram_pool[slot])
                     )
 
-        if small_ops:
-            def _read_small(ops=small_ops, _fd=fd):
-                for p, fo, nb in ops:
-                    _pread_into_ptr(_fd, p, fo, nb)
-            futs.append(self._executor.submit(_read_small))
+            # Read GPU-targeted experts in waves of `self._num_staging` through pinned bounce -> async H2D!
+            gpu_items = [(e, g, slot) for e, kind, g, slot in assignments if kind == "gpu"]
+            step = self._num_staging
+            for i in range(0, len(gpu_items), step):
+                batch = gpu_items[i : i + step]
+                futs = []
+                for b_idx, (e, g, slot) in enumerate(batch):
+                    hbuf = self._host_bounce[b_idx, :tb]
+                    futs.append((e, g, slot, hbuf, self._executor.submit(self._read_expert_sync, st, e, hbuf)))
+                for e, g, slot, hbuf, fut in futs:
+                    fut.result()
+                    st.gpu_lrus[g][e] = slot
+                    st.expert_gpu_loc[e] = (g, slot)
+                    if use_cuda and self._io_streams[g] is not None:
+                        with torch.cuda.stream(self._io_streams[g]):
+                            st.gpu_pools[g][slot].copy_(hbuf, non_blocking=True)
+                    else:
+                        st.gpu_pools[g][slot].copy_(hbuf)
+                if use_cuda:
+                    for g in range(self.num_gpus):
+                        if self._io_streams[g] is not None:
+                            self._io_streams[g].synchronize()
 
-        return futs, min_off, max_end - min_off
+            for fut in ram_futs:
+                fut.result()
 
-    def prepare_layer_experts(
+            total_loaded += len(assignments)
+            total_bytes += len(assignments) * tb
+            if self.fadv_dontneed:
+                fsize = os.fstat(st.fd).st_size
+                self._drop_page_cache(st.fd, 0, fsize)
+
+            if (lid - self.num_dense_blocks + 1) % 10 == 0 or lid == self.num_hidden_layers - 1:
+                dt = time.monotonic() - t0
+                logger.info(
+                    "EXL3 preload: layer %d/%d (%.1f GiB in %.1fs = %.2f GB/s)",
+                    lid + 1,
+                    self.num_hidden_layers,
+                    total_bytes / (1024**3),
+                    dt,
+                    (total_bytes / 1e9) / max(0.01, dt),
+                )
+
+    def _try_swap_ram_to_gpu(
+        self,
+        st: _LayerTierState,
+        eid: int,
+        ram_slot: int,
+        target_gpu: int,
+        pinned_ids: set[int],
+    ) -> Optional[int]:
+        """LFU-guarded promotion: swap hot RAM expert with lowest-frequency victim on `target_gpu`."""
+        gpu_lru = st.gpu_lrus[target_gpu]
+        if st.gpu_pools[target_gpu] is None:
+            return None
+        if st.gpu_free_slots[target_gpu]:
+            gslot = st.gpu_free_slots[target_gpu].pop()
+            del st.ram_lru[eid]
+            st.ram_free_slots.append(ram_slot)
+            gpu_lru[eid] = gslot
+            st.expert_gpu_loc[eid] = (target_gpu, gslot)
+            return gslot
+
+        best_victim = None
+        best_gslot = None
+        best_cnt = 1 << 60
+        checked = 0
+        for victim_id, gslot in gpu_lru.items():
+            if victim_id in pinned_ids:
+                continue
+            cnt = st.hit_counts[victim_id]
+            if cnt < best_cnt:
+                best_cnt = cnt
+                best_victim = victim_id
+                best_gslot = gslot
+            checked += 1
+            if checked >= 6:
+                break
+
+        if best_victim is None or best_gslot is None or st.hit_counts[eid] <= best_cnt:
+            return None
+
+        # True 1-to-1 exclusive swap between (target_gpu, best_gslot) and (RAM, ram_slot)!
+        del gpu_lru[best_victim]
+        del st.expert_gpu_loc[best_victim]
+        del st.ram_lru[eid]
+
+        gpu_lru[eid] = best_gslot
+        st.expert_gpu_loc[eid] = (target_gpu, best_gslot)
+        st.ram_lru[best_victim] = ram_slot
+        return best_gslot
+
+    def _run_expert_on_gpu(
+        self,
+        x_dev: torch.Tensor,
+        rows: torch.Tensor,
+        ww: torch.Tensor,
+        views: ExpertViews,
+        ex_norm_row: torch.Tensor,
+        rms_norm_eps: float,
+        acc_dev: torch.Tensor,
+    ) -> None:
+        h_dim = x_dev.shape[-1]
+        h_up = exl3_matmul(
+            x_dev[rows],
+            views.up_trellis,
+            views.up_suh,
+            views.up_svh,
+            codebook_id=self.codebook_id,
+            out_dtype=x_dev.dtype,
+        )
+        h_up = relu2(h_up, fast_math=False)
+        y = exl3_matmul(
+            h_up,
+            views.dn_trellis,
+            views.dn_suh,
+            views.dn_svh,
+            codebook_id=self.codebook_id,
+            out_dtype=torch.float32,
+        )
+        y = F.rms_norm(y, (h_dim,), eps=rms_norm_eps) * ex_norm_row
+        acc_dev.index_add_(0, rows, y.to(x_dev.dtype).float() * ww.unsqueeze(1))
+
+    def forward_layer_experts(
         self,
         layer_id: int,
-        expert_ids: List[int],
-        update_cache: bool = True,
-    ) -> PreparedLayerExperts:
-        """Kick off async RAM->GPU promotions and chunked zero-copy storage reads for one wave."""
+        x: torch.Tensor,
+        expert_slices: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        ex_norm_scale: torch.Tensor,
+        rms_norm_eps: float,
+        shared_fn,
+    ) -> torch.Tensor:
+        """Execute all routed experts across all GPUs in parallel + overlap shared expert on GPU 0."""
         st = self.layers[layer_id]
         tb = st.layout.total_bytes
-        pinned_set = set(expert_ids)
-        use_cuda = self.device.type == "cuda"
+        n_tok, h_dim = x.shape
+        use_cuda = self.devices[0].type == "cuda"
+        es_list = list(expert_slices.keys())
+        pinned_set = set(es_list)
+        update_cache = n_tok <= 16
 
-        gpu_hits: Dict[int, ExpertViews] = {}
-        ram_pending: List[Tuple[int, ExpertViews, Optional[torch.cuda.Event]]] = []
-        nvme_items = []
+        # Ensure per-GPU replicated ex_norm is initialized
+        if st.ex_norm_per_gpu[0] is None:
+            self.register_layer_expert_norm(layer_id, ex_norm_scale)
 
-        staging_idx = 0
+        # 1) Classify active experts: GPU-resident (per GPU), RAM-resident, or Disk miss.
+        gpu_work: List[List[Tuple[int, ExpertViews]]] = [[] for _ in range(self.num_gpus)]
+        ram_misses: List[Tuple[int, int]] = []
+        disk_misses: List[int] = []
 
-        def _get_gpu_target(eid: int) -> Tuple[torch.Tensor, ExpertViews]:
-            nonlocal staging_idx
-            if update_cache and st.gpu_pool is not None:
-                slot = self._acquire_gpu_slot_with_demotion(st, eid, pinned_set)
-                if slot is not None:
-                    return st.gpu_pool[slot], st.gpu_views[slot]
-            assert staging_idx < self._num_staging, (
-                f"Wave exceeded staging capacity ({self._num_staging})"
-            )
-            buf = self._gpu_staging[staging_idx, :tb]
-            staging_idx += 1
-            return buf, st.layout.views_from_flat(buf)
-
-        # Ensure io_stream waits for current stream compute before reusing any GPU cache slot.
-        if use_cuda and self._io_stream is not None:
-            self._io_stream.wait_stream(torch.cuda.current_stream(self.device))
-
-        ram_hits_list: List[Tuple[int, int]] = []
-        nvme_misses_list: List[int] = []
-
-        for eid in expert_ids:
+        for eid in es_list:
             st.hit_counts[eid] += 1
-            if eid in st.gpu_lru:
-                st.gpu_lru.move_to_end(eid)
-                gpu_hits[eid] = st.gpu_views[st.gpu_lru[eid]]
+            loc = st.expert_gpu_loc.get(eid)
+            if loc is not None:
+                g, slot = loc
+                st.gpu_lrus[g].move_to_end(eid)
+                gpu_work[g].append((eid, st.gpu_views[g][slot]))
                 self.stat_gpu_hits += 1
             elif eid in st.ram_lru:
-                ram_slot = st.ram_lru.pop(eid) if update_cache and st.gpu_pool is not None else st.ram_lru[eid]
-                if not (update_cache and st.gpu_pool is not None):
-                    st.ram_lru.move_to_end(eid)
-                ram_hits_list.append((eid, ram_slot))
+                st.ram_lru.move_to_end(eid)
+                ram_misses.append((eid, st.ram_lru[eid]))
                 self.stat_ram_hits += 1
             else:
-                nvme_misses_list.append(eid)
+                disk_misses.append(eid)
                 self.stat_nvme_reads += 1
                 self.stat_nvme_bytes += tb
 
-        # 1) Promote RAM hits -> GPU via fast async PCIe H2D (and return RAM slot to free pool if promoted).
-        for eid, ram_slot in ram_hits_list:
-            gpu_buf, gpu_views = _get_gpu_target(eid)
-            ram_buf = st.ram_pool[ram_slot]
-            if use_cuda and self._io_stream is not None:
-                with torch.cuda.stream(self._io_stream):
-                    gpu_buf.copy_(ram_buf, non_blocking=True)
-                    ev = torch.cuda.Event()
-                    ev.record(self._io_stream)
-            else:
-                gpu_buf.copy_(ram_buf)
-                ev = None
-            if update_cache and st.gpu_pool is not None:
-                st.ram_free_slots.append(ram_slot)
-            ram_pending.append((eid, gpu_views, ev))
+        # 2) Distribute RAM-resident experts across ALL GPUs in parallel (4x PCIe bandwidth!).
+        #    Prefer peer GPUs with fewer resident experts to load-balance compute + PCIe!
+        ram_work_per_gpu: List[List[Tuple[int, int]]] = [[] for _ in range(self.num_gpus)]
+        for i, (eid, ram_slot) in enumerate(ram_misses):
+            # Round-robin across all GPUs (least-loaded GPU first)
+            g = min(range(self.num_gpus), key=lambda d: len(gpu_work[d]) + len(ram_work_per_gpu[d]))
+            ram_work_per_gpu[g].append((eid, ram_slot))
 
-        # 2) Submit chunked zero-copy parallel pread tasks.
-        bounce_idx = 0
-        for eid in nvme_misses_list:
-            gpu_buf, gpu_views = _get_gpu_target(eid)
-            admitted_to_gpu = eid in st.gpu_lru
-            # If not admitted to GPU (still warm or RAM has free space), admit into exclusive Tier-2 RAM!
-            if (not admitted_to_gpu) and update_cache and st.ram_pool is not None:
-                ram_slot = self._acquire_ram_slot(st, eid, pinned_set)
-                if ram_slot is not None:
-                    host_buf = st.ram_pool[ram_slot]
-                else:
-                    assert bounce_idx < self._num_staging, (
-                        f"Wave exceeded bounce capacity ({self._num_staging})"
-                    )
-                    host_buf = self._host_bounce[bounce_idx, :tb]
-                    bounce_idx += 1
+        # 3) Kick off parallel execution on PEER GPUs (1..num_gpus-1) immediately!
+        peer_partials: List[Tuple[int, torch.Tensor, Optional[torch.cuda.Event]]] = []
+        if use_cuda and self.num_gpus > 1:
+            main_stream = torch.cuda.current_stream(self.devices[0])
+            ready_x_ev = torch.cuda.Event()
+            ready_x_ev.record(main_stream)
+
+            for g in range(1, self.num_gpus):
+                if not gpu_work[g] and not ram_work_per_gpu[g]:
+                    continue
+                dev = self.devices[g]
+                cstream = self._compute_streams[g]
+                iostream = self._io_streams[g]
+                with torch.cuda.device(dev):
+                    cstream.wait_event(ready_x_ev)
+                    cstream.wait_stream(iostream)
+                    with torch.cuda.stream(cstream):
+                        x_g = x.to(dev, non_blocking=True)
+                        acc_g = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=dev)
+                        ex_norm_g = st.ex_norm_per_gpu[g]
+
+                        # Kick off async RAM->GPU H2D copies for wave 0 of RAM hits on iostream!
+                        ram_items = ram_work_per_gpu[g]
+                        s_cap = self._num_staging_per_gpu
+
+                        # Run GPU-resident experts FIRST while RAM->GPU transfers are in flight!
+                        ram_waves = [ram_items[k : k + s_cap] for k in range(0, len(ram_items), s_cap)]
+                        first_wave_evs = []
+                        if ram_waves:
+                            iostream.wait_stream(cstream)
+                            with torch.cuda.stream(iostream):
+                                for si, (eid, rslot) in enumerate(ram_waves[0]):
+                                    gbuf = self._gpu_staging[g][si, :tb]
+                                    gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
+                                    ev = torch.cuda.Event()
+                                    ev.record(iostream)
+                                    first_wave_evs.append((eid, rslot, gbuf, ev))
+
+                        for eid, views in gpu_work[g]:
+                            rows0, ww0 = expert_slices[eid]
+                            self._run_expert_on_gpu(
+                                x_g,
+                                rows0.to(dev, non_blocking=True),
+                                ww0.to(dev, non_blocking=True),
+                                views,
+                                ex_norm_g[eid],
+                                rms_norm_eps,
+                                acc_g,
+                            )
+
+                        # Consume wave 0 of RAM hits
+                        for eid, rslot, gbuf, ev in first_wave_evs:
+                            cstream.wait_event(ev)
+                            rows0, ww0 = expert_slices[eid]
+                            self._run_expert_on_gpu(
+                                x_g,
+                                rows0.to(dev, non_blocking=True),
+                                ww0.to(dev, non_blocking=True),
+                                st.layout.views_from_flat(gbuf),
+                                ex_norm_g[eid],
+                                rms_norm_eps,
+                                acc_g,
+                            )
+                            # Promote hot RAM expert to peer GPU VRAM (exclusive swap) during decode!
+                            if update_cache:
+                                gslot = self._try_swap_ram_to_gpu(st, eid, rslot, g, pinned_set)
+                                if gslot is not None:
+                                    iostream.wait_stream(cstream)
+                                    with torch.cuda.stream(iostream):
+                                        st.ram_pool[rslot].copy_(st.gpu_pools[g][gslot], non_blocking=True)
+                                        st.gpu_pools[g][gslot].copy_(gbuf, non_blocking=True)
+
+                        # Consume any remaining RAM waves (only during multi-token prefill)
+                        for wave in ram_waves[1:]:
+                            iostream.wait_stream(cstream)
+                            wevs = []
+                            with torch.cuda.stream(iostream):
+                                for si, (eid, rslot) in enumerate(wave):
+                                    gbuf = self._gpu_staging[g][si, :tb]
+                                    gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
+                                    ev = torch.cuda.Event()
+                                    ev.record(iostream)
+                                    wevs.append((eid, gbuf, ev))
+                            for eid, gbuf, ev in wevs:
+                                cstream.wait_event(ev)
+                                rows0, ww0 = expert_slices[eid]
+                                self._run_expert_on_gpu(
+                                    x_g,
+                                    rows0.to(dev, non_blocking=True),
+                                    ww0.to(dev, non_blocking=True),
+                                    st.layout.views_from_flat(gbuf),
+                                    ex_norm_g[eid],
+                                    rms_norm_eps,
+                                    acc_g,
+                                )
+
+                        done_ev = torch.cuda.Event()
+                        done_ev.record(cstream)
+                        peer_partials.append((g, acc_g, done_ev))
+
+        # 4) SIMULTANEOUSLY ON GPU 0: run shared expert + GPU 0 resident experts + GPU 0 RAM/disk misses!
+        sh_n = shared_fn()
+        if use_cuda and self._io_streams[0] is not None:
+            torch.cuda.current_stream(self.devices[0]).wait_stream(self._io_streams[0])
+        acc_0 = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=x.device)
+        ex_norm_0 = st.ex_norm_per_gpu[0]
+
+        # Kick off GPU 0 RAM hits wave 0 on io_stream[0] while running GPU 0 resident experts
+        ram0 = ram_work_per_gpu[0]
+        s_cap0 = self._num_staging_per_gpu
+        ram0_waves = [ram0[k : k + s_cap0] for k in range(0, len(ram0), s_cap0)]
+        first_w0_evs = []
+        if ram0_waves:
+            if use_cuda and self._io_streams[0] is not None:
+                self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
+                with torch.cuda.stream(self._io_streams[0]):
+                    for si, (eid, rslot) in enumerate(ram0_waves[0]):
+                        gbuf = self._gpu_staging[0][si, :tb]
+                        gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(self._io_streams[0])
+                        first_w0_evs.append((eid, rslot, gbuf, ev))
             else:
-                assert bounce_idx < self._num_staging, (
-                    f"Wave exceeded bounce capacity ({self._num_staging})"
+                for si, (eid, rslot) in enumerate(ram0_waves[0]):
+                    gbuf = self._gpu_staging[0][si, :tb]
+                    gbuf.copy_(st.ram_pool[rslot])
+                    first_w0_evs.append((eid, rslot, gbuf, None))
+
+        for eid, views in gpu_work[0]:
+            rows0, ww0 = expert_slices[eid]
+            self._run_expert_on_gpu(x, rows0, ww0, views, ex_norm_0[eid], rms_norm_eps, acc_0)
+
+        for eid, rslot, gbuf, ev in first_w0_evs:
+            if ev is not None and use_cuda:
+                torch.cuda.current_stream(self.devices[0]).wait_event(ev)
+            rows0, ww0 = expert_slices[eid]
+            self._run_expert_on_gpu(
+                x, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
+            )
+            if update_cache:
+                gslot = self._try_swap_ram_to_gpu(st, eid, rslot, 0, pinned_set)
+                if gslot is not None and use_cuda and self._io_streams[0] is not None:
+                    self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
+                    with torch.cuda.stream(self._io_streams[0]):
+                        st.ram_pool[rslot].copy_(st.gpu_pools[0][gslot], non_blocking=True)
+                        st.gpu_pools[0][gslot].copy_(gbuf, non_blocking=True)
+
+        for wave in ram0_waves[1:]:
+            wevs = []
+            if use_cuda and self._io_streams[0] is not None:
+                self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
+                with torch.cuda.stream(self._io_streams[0]):
+                    for si, (eid, rslot) in enumerate(wave):
+                        gbuf = self._gpu_staging[0][si, :tb]
+                        gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(self._io_streams[0])
+                        wevs.append((eid, gbuf, ev))
+            else:
+                for si, (eid, rslot) in enumerate(wave):
+                    gbuf = self._gpu_staging[0][si, :tb]
+                    gbuf.copy_(st.ram_pool[rslot])
+                    wevs.append((eid, gbuf, None))
+            for eid, gbuf, ev in wevs:
+                if ev is not None and use_cuda:
+                    torch.cuda.current_stream(self.devices[0]).wait_event(ev)
+                rows0, ww0 = expert_slices[eid]
+                self._run_expert_on_gpu(
+                    x, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
                 )
-                host_buf = self._host_bounce[bounce_idx, :tb]
-                bounce_idx += 1
 
-            futs, min_off, span = self._submit_chunked_expert_read(st, eid, host_buf)
-            nvme_items.append((eid, gpu_views, host_buf, gpu_buf, futs, min_off, span))
+        # 5) Fallback disk misses (only happens if total VRAM + RAM < 254.7 GiB, e.g. 1x A40!)
+        if disk_misses:
+            for i in range(0, len(disk_misses), s_cap0):
+                chunk = disk_misses[i : i + s_cap0]
+                futs = []
+                for si, eid in enumerate(chunk):
+                    hbuf = self._host_bounce[si, :tb]
+                    futs.append((eid, si, hbuf, self._executor.submit(self._read_expert_sync, st, eid, hbuf)))
+                for eid, si, hbuf, fut in futs:
+                    min_off, span = fut.result()
+                    gbuf = self._gpu_staging[0][si, :tb]
+                    gbuf.copy_(hbuf, non_blocking=use_cuda)
+                    rows0, ww0 = expert_slices[eid]
+                    self._run_expert_on_gpu(
+                        x, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
+                    )
+                    if self.fadv_dontneed and span > 0:
+                        self._fadv_executor.submit(self._drop_page_cache, st.fd, min_off, span)
+
+        # 6) Reduce tiny partial sums [N, H] from peer GPUs 1..3 back to GPU 0!
+        if peer_partials:
+            cur_s0 = torch.cuda.current_stream(self.devices[0])
+            for g, acc_g, done_ev in peer_partials:
+                cur_s0.wait_event(done_ev)
+                acc_0.add_(acc_g.to(self.devices[0], non_blocking=True))
 
         now = time.monotonic()
-        if now - self._last_log_t >= 30.0:
+        if now - self._last_log_t >= 15.0:
             self._last_log_t = now
             tot = max(1, self.stat_gpu_hits + self.stat_ram_hits + self.stat_nvme_reads)
             logger.info(
-                "EXL3 cache stats: GPU=%.1f%% (%d) | RAM=%.1f%% (%d) | Storage=%.1f%% (%d, %.2f GiB read)",
+                "EXL3 multi-GPU stats: GPU=%.1f%% (%d) | RAM=%.1f%% (%d) | Disk=%.1f%% (%d, %.2f GiB)",
                 100.0 * self.stat_gpu_hits / tot,
                 self.stat_gpu_hits,
                 100.0 * self.stat_ram_hits / tot,
@@ -677,26 +894,7 @@ class Exl3TieredExpertStore:
                 self.stat_nvme_bytes / (1024**3),
             )
 
-        return PreparedLayerExperts(self, layer_id, gpu_hits, ram_pending, nvme_items)
-
-    def split_waves(
-        self, layer_id: int, expert_ids: List[int]
-    ) -> List[List[int]]:
-        """Split `expert_ids` into waves where each wave has <= `_num_staging` non-GPU-cached experts."""
-        st = self.layers[layer_id]
-        hits = [e for e in expert_ids if e in st.gpu_lru]
-        misses = [e for e in expert_ids if e not in st.gpu_lru]
-        if not misses:
-            return [hits] if hits else []
-        waves: List[List[int]] = []
-        step = self._num_staging
-        for i in range(0, len(misses), step):
-            chunk = misses[i : i + step]
-            if i == 0 and hits:
-                waves.append(hits + chunk)
-            else:
-                waves.append(chunk)
-        return waves
+        return (acc_0 + sh_n.float()).to(x.dtype)
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)

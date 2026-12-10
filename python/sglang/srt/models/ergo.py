@@ -129,6 +129,10 @@ class ErgoModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.feed_forward, ErgoMoEFeedForward):
                 layer.feed_forward._exl3_store = store
+                store.register_layer_expert_norm(
+                    layer.feed_forward.layer_id,
+                    layer.feed_forward.expert_output_norm.scale,
+                )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -491,63 +495,21 @@ class ErgoMoEFeedForward(nn.Module):
             expert_slices[e] = (tok_s[start : start + c], w_s[start : start + c])
             start += c
 
-        # Update LRU cache during decode / small batches; avoid thrashing on large prefill.
-        update_cache = n_tok <= 16
-        waves = store.split_waves(self.layer_id, es_list)
-
-        # 1) Kick off wave 0 async RAM->GPU and NVMe->RAM->GPU transfers immediately.
-        wave0 = (
-            store.prepare_layer_experts(
-                self.layer_id, waves[0], update_cache=update_cache
+        def _run_shared() -> torch.Tensor:
+            sh, _ = self.shared_up_proj(x)
+            sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+            return _rms_norm_rows_(
+                sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
             )
-            if waves
-            else None
+
+        return store.forward_layer_experts(
+            layer_id=self.layer_id,
+            x=x,
+            expert_slices=expert_slices,
+            ex_norm_scale=self.expert_output_norm.scale,
+            rms_norm_eps=self.rms_norm_eps,
+            shared_fn=_run_shared,
         )
-
-        # 2) Overlap: run shared expert on GPU while wave 0 misses stream from RAM/NVMe.
-        sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
-        sh_n = _rms_norm_rows_(
-            sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
-        )
-
-        # 3) Run routed experts wave by wave as each expert becomes ready on GPU.
-        acc = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=x.device)
-        cb = self._exl3_codebook_id
-        ex_norm_scale = self.expert_output_norm.scale
-
-        def _run_prepared(prep) -> None:
-            for eid, views in prep.iter_ready_experts():
-                rows, ww = expert_slices[eid]
-                h_up = exl3_matmul(
-                    x[rows],
-                    views.up_trellis,
-                    views.up_suh,
-                    views.up_svh,
-                    codebook_id=cb,
-                    out_dtype=x.dtype,
-                )
-                h_up = relu2(h_up, fast_math=False)
-                y = exl3_matmul(
-                    h_up,
-                    views.dn_trellis,
-                    views.dn_suh,
-                    views.dn_svh,
-                    codebook_id=cb,
-                    out_dtype=torch.float32,
-                )
-                y = F.rms_norm(y, (h_dim,), eps=self.rms_norm_eps) * ex_norm_scale[eid]
-                acc.index_add_(0, rows, y.to(x.dtype).float() * ww.unsqueeze(1))
-
-        if wave0 is not None:
-            _run_prepared(wave0)
-        for wave in waves[1:]:
-            prep = store.prepare_layer_experts(
-                self.layer_id, wave, update_cache=update_cache
-            )
-            _run_prepared(prep)
-
-        return (acc + sh_n.float()).to(x.dtype)
 
     def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
         topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
