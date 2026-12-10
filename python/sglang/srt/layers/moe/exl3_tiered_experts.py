@@ -418,10 +418,11 @@ class Exl3TieredExpertStore:
             torch.empty((self._scratch_max_m, h_dim), dtype=torch.float16, device=dev)
             for dev in self.devices
         ]
-        # Batched per-GPU decode1 output buffer: up to top_k experts written into [k_g, H] fp16
-        # so we run ONE batched rms_norm + weighted sum per GPU instead of 4 launches/expert!
+        # Batched per-GPU output buffer:
+        # - decode1 uses up to top_k rows; DSpark verify (n_tok <= 16) uses up to 16 * top_k = 128..256 rows!
+        # Writing down_proj directly here lets us run ONE batched rms_norm + scale + index_add_ per GPU!
         self._scratch_y_batch = [
-            torch.empty((max(self.top_k, 16), h_dim), dtype=torch.float16, device=dev)
+            torch.empty((max(self.top_k * 16, 256), h_dim), dtype=torch.float16, device=dev)
             for dev in self.devices
         ]
         self._scratch_acc_1tok = [
@@ -1104,6 +1105,52 @@ class Exl3TieredExpertStore:
 
         return (acc_0 + sh_n.float()).to(x.dtype)
 
+    def _run_expert_multi_gemm_into(
+        self,
+        gpu_idx: int,
+        x_fp16_g: torch.Tensor,
+        rows: torch.Tensor,
+        views: ExpertViews,
+        y_out_slice: torch.Tensor,
+        ext,
+    ) -> None:
+        """Zero-alloc up_proj -> relu2 -> down_proj for m <= 16 writing directly into y_out_slice [m, H] fp16."""
+        m = rows.shape[0]
+        x_in = x_fp16_g.index_select(0, rows)
+        x_had = self._scratch_x_had[gpu_idx][:m]
+        h_up = self._scratch_h_up[gpu_idx][:m]
+        h_up_had = self._scratch_h_up_had[gpu_idx][:m]
+        ext.exl3_gemm(
+            x_in, views.up_trellis, h_up, views.up_suh, x_had, views.up_svh,
+            -1, self._mcg, self._mul1, 0,
+        )
+        torch.relu_(h_up)
+        h_up.mul_(h_up)
+        ext.exl3_gemm(
+            h_up, views.dn_trellis, y_out_slice, views.dn_suh, h_up_had, views.dn_svh,
+            -1, self._mcg, self._mul1, 0,
+        )
+
+    @staticmethod
+    def _finalize_multi_batch(
+        y_batch: torch.Tensor,
+        tot_rows: int,
+        all_r_g: torch.Tensor,
+        all_w_g: torch.Tensor,
+        all_eid_g: torch.Tensor,
+        ex_norm_g: torch.Tensor,
+        rms_norm_eps: float,
+        acc_g: torch.Tensor,
+    ) -> None:
+        """Single batched rms_norm + per-expert scale + weighted index_add_ for all experts on GPU g."""
+        if tot_rows == 0:
+            return
+        h_dim = y_batch.shape[-1]
+        yb = F.rms_norm(y_batch[:tot_rows].float(), (h_dim,), eps=rms_norm_eps)
+        yb.mul_(ex_norm_g.index_select(0, all_eid_g))
+        yb.mul_(all_w_g.unsqueeze(1))
+        acc_g.index_add_(0, all_r_g, yb)
+
     def _run_expert_on_gpu(
         self,
         x_dev: torch.Tensor,
@@ -1219,9 +1266,42 @@ class Exl3TieredExpertStore:
             )
             ram_work_per_gpu[g].append((eid, ram_slot))
 
-        # 3) Kick off parallel execution on PEER GPUs (1..num_gpus-1) via reusable pinned host staging!
+        # 3) Kick off wave-0 RAM->GPU H2D copies across ALL GPUs simultaneously at t=0!
+        ext = get_exl3_ext() if use_cuda else None
+        s_cap = self._num_staging_per_gpu
+        all_ram_waves: List[List[List[Tuple[int, int]]]] = [
+            [ram_work_per_gpu[g][k : k + s_cap] for k in range(0, len(ram_work_per_gpu[g]), s_cap)]
+            for g in range(self.num_gpus)
+        ]
+        all_w0_evs: List[List[Tuple[int, int, int, torch.Tensor, Optional[torch.cuda.Event]]]] = [
+            [] for _ in range(self.num_gpus)
+        ]
+        if use_cuda:
+            for g in range(self.num_gpus):
+                if all_ram_waves[g] and self._io_streams[g] is not None:
+                    dev = self.devices[g]
+                    iostream = self._io_streams[g]
+                    with torch.cuda.device(dev), torch.cuda.stream(iostream):
+                        for si, (eid, rslot) in enumerate(all_ram_waves[g][0]):
+                            busy_ev = self._staging_busy_evs[g][si]
+                            if busy_ev is not None:
+                                iostream.wait_event(busy_ev)
+                            gbuf = self._gpu_staging[g][si, :tb]
+                            gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
+                            ev = torch.cuda.Event()
+                            ev.record(iostream)
+                            all_w0_evs[g].append((eid, rslot, si, gbuf, ev))
+        else:
+            if all_ram_waves[0]:
+                for si, (eid, rslot) in enumerate(all_ram_waves[0][0]):
+                    gbuf = self._gpu_staging[0][si, :tb]
+                    gbuf.copy_(st.ram_pool[rslot])
+                    all_w0_evs[0].append((eid, rslot, si, gbuf, None))
+
+        # 3b) Kick off parallel execution on PEER GPUs (1..num_gpus-1) via reusable pinned host staging!
         peer_partials: List[Tuple[int, torch.Tensor, Optional[torch.cuda.Event]]] = []
         x_fp16_0 = x.to(torch.float16).contiguous() if use_cuda else x
+        use_batched_verify = use_cuda and ext is not None and n_tok <= self._scratch_max_m
         if use_cuda and self.num_gpus > 1:
             self._ensure_multi_cap(n_tok, h_dim)
             main_stream = torch.cuda.current_stream(self.devices[0])
@@ -1237,10 +1317,11 @@ class Exl3TieredExpertStore:
                 cstream = self._compute_streams[g]
                 iostream = self._io_streams[g]
 
-                # Pack ALL rows & weights for GPU g into 1 contiguous CPU tensor -> 1 H2D copy!
+                # Pack ALL rows, weights (and expert IDs for batched post-norm) into 1 H2D copy!
                 g_eids = [eid for eid, _ in gpu_work[g]] + [eid for eid, _ in ram_work_per_gpu[g]]
                 r_parts = []
                 w_parts = []
+                eid_parts = []
                 offsets_g: Dict[int, Tuple[int, int]] = {}
                 cur_off = 0
                 for eid in g_eids:
@@ -1252,70 +1333,82 @@ class Exl3TieredExpertStore:
                     r_parts.append(rc)
                     w_parts.append(wc)
                     ln = rc.shape[0]
+                    if use_batched_verify:
+                        eid_parts.append(torch.full((ln,), eid, dtype=torch.long))
                     offsets_g[eid] = (cur_off, cur_off + ln)
                     cur_off += ln
                 all_r_cpu = torch.cat(r_parts, dim=0)
                 all_w_cpu = torch.cat(w_parts, dim=0)
+                can_batch_g = use_batched_verify and cur_off <= self._scratch_y_batch[g].shape[0]
+                all_eid_cpu = torch.cat(eid_parts, dim=0) if can_batch_g else None
+
+                ram_waves = all_ram_waves[g]
+                first_wave_evs = all_w0_evs[g]
 
                 with torch.cuda.device(dev):
-                    ram_items = ram_work_per_gpu[g]
-                    s_cap = self._num_staging_per_gpu
-                    ram_waves = [ram_items[k : k + s_cap] for k in range(0, len(ram_items), s_cap)]
-                    first_wave_evs = []
-                    if ram_waves:
-                        with torch.cuda.stream(iostream):
-                            for si, (eid, rslot) in enumerate(ram_waves[0]):
-                                gbuf = self._gpu_staging[g][si, :tb]
-                                gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
-                                ev = torch.cuda.Event()
-                                ev.record(iostream)
-                                first_wave_evs.append((eid, rslot, gbuf, ev))
-
                     cstream.wait_event(ready_x_ev)
                     with torch.cuda.stream(cstream):
                         x_g = self._gpu_x_multi[g][:n_tok]
                         x_g.copy_(x_host, non_blocking=True)
                         all_r_g = all_r_cpu.to(dev, non_blocking=True)
                         all_w_g = all_w_cpu.to(dev, non_blocking=True)
+                        all_eid_g = all_eid_cpu.to(dev, non_blocking=True) if can_batch_g else None
                         acc_g = self._gpu_acc_multi[g][:n_tok]
                         acc_g.zero_()
                         ex_norm_g = st.ex_norm_per_gpu[g]
+                        y_batch_g = self._scratch_y_batch[g]
 
                         for eid, views in gpu_work[g]:
                             s0, s1 = offsets_g[eid]
-                            self._run_expert_on_gpu(
-                                x_g,
-                                all_r_g[s0:s1],
-                                all_w_g[s0:s1],
-                                views,
-                                ex_norm_g[eid],
-                                rms_norm_eps,
-                                acc_g,
-                                gpu_idx=g,
-                            )
+                            if can_batch_g:
+                                self._run_expert_multi_gemm_into(
+                                    g, x_g, all_r_g[s0:s1], views, y_batch_g[s0:s1], ext
+                                )
+                            else:
+                                self._run_expert_on_gpu(
+                                    x_g,
+                                    all_r_g[s0:s1],
+                                    all_w_g[s0:s1],
+                                    views,
+                                    ex_norm_g[eid],
+                                    rms_norm_eps,
+                                    acc_g,
+                                    gpu_idx=g,
+                                )
 
                         # Consume wave 0 of RAM hits
-                        for eid, rslot, gbuf, ev in first_wave_evs:
+                        for eid, rslot, si, gbuf, ev in first_wave_evs:
                             cstream.wait_event(ev)
                             s0, s1 = offsets_g[eid]
-                            self._run_expert_on_gpu(
-                                x_g,
-                                all_r_g[s0:s1],
-                                all_w_g[s0:s1],
-                                st.layout.views_from_flat(gbuf),
-                                ex_norm_g[eid],
-                                rms_norm_eps,
-                                acc_g,
-                                gpu_idx=g,
-                            )
+                            if can_batch_g:
+                                self._run_expert_multi_gemm_into(
+                                    g, x_g, all_r_g[s0:s1], st.layout.views_from_flat(gbuf), y_batch_g[s0:s1], ext
+                                )
+                            else:
+                                self._run_expert_on_gpu(
+                                    x_g,
+                                    all_r_g[s0:s1],
+                                    all_w_g[s0:s1],
+                                    st.layout.views_from_flat(gbuf),
+                                    ex_norm_g[eid],
+                                    rms_norm_eps,
+                                    acc_g,
+                                    gpu_idx=g,
+                                )
+                            done_si = torch.cuda.Event()
+                            done_si.record(cstream)
+                            self._staging_busy_evs[g][si] = done_si
                             # Promote hot RAM expert to peer GPU VRAM (exclusive swap) during decode!
                             if update_cache:
                                 gslot = self._try_swap_ram_to_gpu(st, eid, rslot, g, pinned_set)
                                 if gslot is not None:
-                                    iostream.wait_stream(cstream)
+                                    iostream.wait_event(done_si)
                                     with torch.cuda.stream(iostream):
                                         st.ram_pool[rslot].copy_(st.gpu_pools[g][gslot], non_blocking=True)
                                         st.gpu_pools[g][gslot].copy_(gbuf, non_blocking=True)
+                                        swap_ev = torch.cuda.Event()
+                                        swap_ev.record(iostream)
+                                        self._staging_busy_evs[g][si] = swap_ev
 
                         # Double-buffered ring for any remaining RAM waves (overlaps H2D with prefill GEMM!)
                         if len(ram_waves) > 1:
@@ -1342,6 +1435,32 @@ class Exl3TieredExpertStore:
                                     p_eid, p_si, p_gbuf, p_ev = pending_q.pop(0)
                                     cstream.wait_event(p_ev)
                                     s0, s1 = offsets_g[p_eid]
+                                    if can_batch_g:
+                                        self._run_expert_multi_gemm_into(
+                                            g, x_g, all_r_g[s0:s1], st.layout.views_from_flat(p_gbuf), y_batch_g[s0:s1], ext
+                                        )
+                                    else:
+                                        self._run_expert_on_gpu(
+                                            x_g,
+                                            all_r_g[s0:s1],
+                                            all_w_g[s0:s1],
+                                            st.layout.views_from_flat(p_gbuf),
+                                            ex_norm_g[p_eid],
+                                            rms_norm_eps,
+                                            acc_g,
+                                            gpu_idx=g,
+                                        )
+                                    done_si = torch.cuda.Event()
+                                    done_si.record(cstream)
+                                    self._staging_busy_evs[g][p_si] = done_si
+                            for p_eid, p_si, p_gbuf, p_ev in pending_q:
+                                cstream.wait_event(p_ev)
+                                s0, s1 = offsets_g[p_eid]
+                                if can_batch_g:
+                                    self._run_expert_multi_gemm_into(
+                                        g, x_g, all_r_g[s0:s1], st.layout.views_from_flat(p_gbuf), y_batch_g[s0:s1], ext
+                                    )
+                                else:
                                     self._run_expert_on_gpu(
                                         x_g,
                                         all_r_g[s0:s1],
@@ -1352,25 +1471,14 @@ class Exl3TieredExpertStore:
                                         acc_g,
                                         gpu_idx=g,
                                     )
-                                    done_si = torch.cuda.Event()
-                                    done_si.record(cstream)
-                                    self._staging_busy_evs[g][p_si] = done_si
-                            for p_eid, p_si, p_gbuf, p_ev in pending_q:
-                                cstream.wait_event(p_ev)
-                                s0, s1 = offsets_g[p_eid]
-                                self._run_expert_on_gpu(
-                                    x_g,
-                                    all_r_g[s0:s1],
-                                    all_w_g[s0:s1],
-                                    st.layout.views_from_flat(p_gbuf),
-                                    ex_norm_g[p_eid],
-                                    rms_norm_eps,
-                                    acc_g,
-                                    gpu_idx=g,
-                                )
                                 done_si = torch.cuda.Event()
                                 done_si.record(cstream)
                                 self._staging_busy_evs[g][p_si] = done_si
+
+                        if can_batch_g:
+                            self._finalize_multi_batch(
+                                y_batch_g, cur_off, all_r_g, all_w_g, all_eid_g, ex_norm_g, rms_norm_eps, acc_g
+                            )
 
                         acc_host = self._host_acc_multi[g][:n_tok]
                         acc_host.copy_(acc_g, non_blocking=True)
@@ -1378,29 +1486,10 @@ class Exl3TieredExpertStore:
                         done_ev.record(cstream)
                         peer_partials.append((g, acc_host, done_ev))
 
-        # 4) SIMULTANEOUSLY ON GPU 0: kick off RAM->GPU wave 0 BEFORE shared_fn(), then run GPU 0 work!
-        ram0 = ram_work_per_gpu[0]
-        s_cap0 = self._num_staging_per_gpu
-        ram0_waves = [ram0[k : k + s_cap0] for k in range(0, len(ram0), s_cap0)]
-        first_w0_evs = []
-        if ram0_waves:
-            if use_cuda and self._io_streams[0] is not None:
-                iostream0 = self._io_streams[0]
-                with torch.cuda.stream(iostream0):
-                    for si, (eid, rslot) in enumerate(ram0_waves[0]):
-                        busy_ev = self._staging_busy_evs[0][si]
-                        if busy_ev is not None:
-                            iostream0.wait_event(busy_ev)
-                        gbuf = self._gpu_staging[0][si, :tb]
-                        gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
-                        ev = torch.cuda.Event()
-                        ev.record(iostream0)
-                        first_w0_evs.append((eid, rslot, si, gbuf, ev))
-            else:
-                for si, (eid, rslot) in enumerate(ram0_waves[0]):
-                    gbuf = self._gpu_staging[0][si, :tb]
-                    gbuf.copy_(st.ram_pool[rslot])
-                    first_w0_evs.append((eid, rslot, si, gbuf, None))
+        # 4) SIMULTANEOUSLY ON GPU 0: wave-0 H2D was already launched at t=0! Run shared_fn() + GPU 0 work!
+        s_cap0 = s_cap
+        ram0_waves = all_ram_waves[0]
+        first_w0_evs = all_w0_evs[0]
 
         sh_n = shared_fn()
         if use_cuda:
