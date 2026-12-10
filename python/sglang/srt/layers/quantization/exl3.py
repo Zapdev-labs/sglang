@@ -38,6 +38,17 @@ _EXL3_EXT = None
 _EXL3_EXT_CHECKED = False
 _DENSE_SLICE_BYTES = int(os.environ.get("SGLANG_EXL3_DENSE_SLICE_MB", "64")) << 20
 _GEMM_MAX_M = int(os.environ.get("SGLANG_EXL3_GEMM_MAX_M", "16"))
+_XHAD_SCRATCH: Dict[int, torch.Tensor] = {}
+
+
+def _get_xhad_scratch(device: torch.device, m: int, k: int) -> torch.Tensor:
+    dev_idx = device.index if device.index is not None else 0
+    buf = _XHAD_SCRATCH.get(dev_idx)
+    need = m * k
+    if buf is None or buf.numel() < need:
+        buf = torch.empty((max(need, _GEMM_MAX_M * max(k, 8192)),), dtype=torch.float16, device=device)
+        _XHAD_SCRATCH[dev_idx] = buf
+    return buf[:need].view(m, k)
 
 
 def get_exl3_ext():
@@ -128,14 +139,16 @@ def exl3_matmul(
         y = _pytorch_fallback_matmul(x_2d, trellis, suh, svh, codebook_id, out_dtype)
         return y.reshape(*orig_shape[:-1], n)
 
-    x_fp16 = x_2d.to(torch.float16).contiguous()
+    x_fp16 = x_2d if (x_2d.dtype == torch.float16 and x_2d.is_contiguous()) else x_2d.to(torch.float16).contiguous()
     mcg = codebook_id == CODEBOOK_MCG
     mul1 = codebook_id == CODEBOOK_MUL1
 
     if m <= _GEMM_MAX_M:
         out = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
-        x_had = torch.empty_like(x_fp16)
+        x_had = _get_xhad_scratch(x_fp16.device, m, k)
         ext.exl3_gemm(x_fp16, trellis, out, suh, x_had, svh, -1, mcg, mul1, 0)
+        if out_dtype == torch.float16:
+            return out.reshape(*orig_shape[:-1], n)
         return out.to(out_dtype).reshape(*orig_shape[:-1], n)
 
     # Large-M (prefill) path: Hadamard + sliced reconstruct + cuBLAS GEMM.

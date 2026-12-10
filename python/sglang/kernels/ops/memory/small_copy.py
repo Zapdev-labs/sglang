@@ -47,7 +47,13 @@ def _small_copy_kernel(
             tl.store(dst + dst_offset, values, offsets < sizes[i])
 
 
+_SMALL_COPY_UNSUPPORTED = False
+
+
 def try_small_copy(dsts, srcs):
+    global _SMALL_COPY_UNSUPPORTED
+    if _SMALL_COPY_UNSUPPORTED:
+        return False
     if len(dsts) < 2 or len(dsts) != len(srcs):
         return False
     supported = (
@@ -123,16 +129,20 @@ def try_small_copy(dsts, srcs):
                 return False
     largest = max(sizes)
     if largest:
-        _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
-            tuple(srcs),
-            tuple(dsts),
-            tuple(sizes),
-            tuple(cols),
-            tuple(src_strides),
-            tuple(dst_strides),
-            tuple(bit_widths),
-            BLOCK=256,
-        )
+        try:
+            _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
+                tuple(srcs),
+                tuple(dsts),
+                tuple(sizes),
+                tuple(cols),
+                tuple(src_strides),
+                tuple(dst_strides),
+                tuple(bit_widths),
+                BLOCK=256,
+            )
+        except Exception:
+            _SMALL_COPY_UNSUPPORTED = True
+            return False
     return True
 
 

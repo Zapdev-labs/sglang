@@ -478,8 +478,26 @@ class ErgoMoEFeedForward(nn.Module):
             )
         n_tok, h_dim = x.shape
         topk_ids, topk_weights = self._route_exl3(x)
-        k = topk_ids.shape[1]
 
+        def _run_shared() -> torch.Tensor:
+            sh, _ = self.shared_up_proj(x)
+            sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+            return _rms_norm_rows_(
+                sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
+            )
+
+        if n_tok == 1:
+            return store.forward_layer_experts_decode1(
+                layer_id=self.layer_id,
+                x=x,
+                expert_ids=topk_ids[0].tolist(),
+                expert_weights=topk_weights[0].float().tolist(),
+                ex_norm_scale=self.expert_output_norm.scale,
+                rms_norm_eps=self.rms_norm_eps,
+                shared_fn=_run_shared,
+            )
+
+        k = topk_ids.shape[1]
         flat_ids = topk_ids.reshape(-1)
         tok_idx = torch.arange(n_tok, device=x.device).repeat_interleave(k)
         order = torch.argsort(flat_ids, stable=True)
@@ -494,13 +512,6 @@ class ErgoMoEFeedForward(nn.Module):
         for e, c in zip(es_list, counts_list):
             expert_slices[e] = (tok_s[start : start + c], w_s[start : start + c])
             start += c
-
-        def _run_shared() -> torch.Tensor:
-            sh, _ = self.shared_up_proj(x)
-            sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
-            return _rms_norm_rows_(
-                sh, self.shared_expert_output_norm.scale, self.rms_norm_eps
-            )
 
         return store.forward_layer_experts(
             layer_id=self.layer_id,
