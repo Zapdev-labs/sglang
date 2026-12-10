@@ -1374,76 +1374,116 @@ class Exl3TieredExpertStore:
                         done_ev.record(cstream)
                         peer_partials.append((g, acc_host, done_ev))
 
-        # 4) SIMULTANEOUSLY ON GPU 0: run shared expert + GPU 0 resident experts + GPU 0 RAM/disk misses!
-        sh_n = shared_fn()
-        if use_cuda and self._io_streams[0] is not None:
-            torch.cuda.current_stream(self.devices[0]).wait_stream(self._io_streams[0])
-        acc_0 = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=x.device)
-        ex_norm_0 = st.ex_norm_per_gpu[0]
-
-        # Kick off GPU 0 RAM hits wave 0 on io_stream[0] while running GPU 0 resident experts
+        # 4) SIMULTANEOUSLY ON GPU 0: kick off RAM->GPU wave 0 BEFORE shared_fn(), then run GPU 0 work!
         ram0 = ram_work_per_gpu[0]
         s_cap0 = self._num_staging_per_gpu
         ram0_waves = [ram0[k : k + s_cap0] for k in range(0, len(ram0), s_cap0)]
         first_w0_evs = []
         if ram0_waves:
             if use_cuda and self._io_streams[0] is not None:
-                self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
-                with torch.cuda.stream(self._io_streams[0]):
+                iostream0 = self._io_streams[0]
+                with torch.cuda.stream(iostream0):
                     for si, (eid, rslot) in enumerate(ram0_waves[0]):
+                        busy_ev = self._staging_busy_evs[0][si]
+                        if busy_ev is not None:
+                            iostream0.wait_event(busy_ev)
                         gbuf = self._gpu_staging[0][si, :tb]
                         gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
                         ev = torch.cuda.Event()
-                        ev.record(self._io_streams[0])
-                        first_w0_evs.append((eid, rslot, gbuf, ev))
+                        ev.record(iostream0)
+                        first_w0_evs.append((eid, rslot, si, gbuf, ev))
             else:
                 for si, (eid, rslot) in enumerate(ram0_waves[0]):
                     gbuf = self._gpu_staging[0][si, :tb]
                     gbuf.copy_(st.ram_pool[rslot])
-                    first_w0_evs.append((eid, rslot, gbuf, None))
+                    first_w0_evs.append((eid, rslot, si, gbuf, None))
+
+        sh_n = shared_fn()
+        if use_cuda:
+            self._ensure_multi_cap(n_tok, h_dim)
+            acc_0 = self._gpu_acc_multi[0][:n_tok]
+            acc_0.zero_()
+            cur_s0 = torch.cuda.current_stream(self.devices[0])
+        else:
+            acc_0 = torch.zeros((n_tok, h_dim), dtype=torch.float32, device=x.device)
+            cur_s0 = None
+        ex_norm_0 = st.ex_norm_per_gpu[0]
 
         for eid, views in gpu_work[0]:
             rows0, ww0 = expert_slices[eid]
-            self._run_expert_on_gpu(x, rows0, ww0, views, ex_norm_0[eid], rms_norm_eps, acc_0)
+            self._run_expert_on_gpu(x_fp16_0, rows0, ww0, views, ex_norm_0[eid], rms_norm_eps, acc_0)
 
-        for eid, rslot, gbuf, ev in first_w0_evs:
-            if ev is not None and use_cuda:
-                torch.cuda.current_stream(self.devices[0]).wait_event(ev)
+        for eid, rslot, si, gbuf, ev in first_w0_evs:
+            if ev is not None and cur_s0 is not None:
+                cur_s0.wait_event(ev)
             rows0, ww0 = expert_slices[eid]
             self._run_expert_on_gpu(
-                x, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
+                x_fp16_0, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
             )
-            if update_cache:
-                gslot = self._try_swap_ram_to_gpu(st, eid, rslot, 0, pinned_set)
-                if gslot is not None and use_cuda and self._io_streams[0] is not None:
-                    self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
-                    with torch.cuda.stream(self._io_streams[0]):
-                        st.ram_pool[rslot].copy_(st.gpu_pools[0][gslot], non_blocking=True)
-                        st.gpu_pools[0][gslot].copy_(gbuf, non_blocking=True)
+            if use_cuda and cur_s0 is not None:
+                done_si = torch.cuda.Event()
+                done_si.record(cur_s0)
+                self._staging_busy_evs[0][si] = done_si
+                if update_cache:
+                    gslot = self._try_swap_ram_to_gpu(st, eid, rslot, 0, pinned_set)
+                    if gslot is not None and self._io_streams[0] is not None:
+                        self._io_streams[0].wait_event(done_si)
+                        with torch.cuda.stream(self._io_streams[0]):
+                            st.ram_pool[rslot].copy_(st.gpu_pools[0][gslot], non_blocking=True)
+                            st.gpu_pools[0][gslot].copy_(gbuf, non_blocking=True)
+                            swap_done = torch.cuda.Event()
+                            swap_done.record(self._io_streams[0])
+                            self._staging_busy_evs[0][si] = swap_done
 
-        for wave in ram0_waves[1:]:
-            wevs = []
-            if use_cuda and self._io_streams[0] is not None:
-                self._io_streams[0].wait_stream(torch.cuda.current_stream(self.devices[0]))
-                with torch.cuda.stream(self._io_streams[0]):
-                    for si, (eid, rslot) in enumerate(wave):
+        # Double-buffered ring for any remaining GPU 0 RAM waves (overlaps H2D with prefill GEMM!)
+        if len(ram0_waves) > 1:
+            if use_cuda and self._io_streams[0] is not None and cur_s0 is not None:
+                iostream0 = self._io_streams[0]
+                ring_pos = 0
+                remaining_ram0 = [item for wave in ram0_waves[1:] for item in wave]
+                pending_q0: List[Tuple[int, int, torch.Tensor, torch.cuda.Event]] = []
+                for eid, rslot in remaining_ram0:
+                    si = ring_pos % s_cap0
+                    ring_pos += 1
+                    busy_ev = self._staging_busy_evs[0][si]
+                    if busy_ev is not None:
+                        iostream0.wait_event(busy_ev)
+                    else:
+                        iostream0.wait_stream(cur_s0)
+                    with torch.cuda.stream(iostream0):
                         gbuf = self._gpu_staging[0][si, :tb]
                         gbuf.copy_(st.ram_pool[rslot], non_blocking=True)
                         ev = torch.cuda.Event()
-                        ev.record(self._io_streams[0])
-                        wevs.append((eid, gbuf, ev))
+                        ev.record(iostream0)
+                    pending_q0.append((eid, si, gbuf, ev))
+                    if len(pending_q0) >= max(2, s_cap0 // 2):
+                        p_eid, p_si, p_gbuf, p_ev = pending_q0.pop(0)
+                        cur_s0.wait_event(p_ev)
+                        rows0, ww0 = expert_slices[p_eid]
+                        self._run_expert_on_gpu(
+                            x_fp16_0, rows0, ww0, st.layout.views_from_flat(p_gbuf), ex_norm_0[p_eid], rms_norm_eps, acc_0
+                        )
+                        done_si = torch.cuda.Event()
+                        done_si.record(cur_s0)
+                        self._staging_busy_evs[0][p_si] = done_si
+                for p_eid, p_si, p_gbuf, p_ev in pending_q0:
+                    cur_s0.wait_event(p_ev)
+                    rows0, ww0 = expert_slices[p_eid]
+                    self._run_expert_on_gpu(
+                        x_fp16_0, rows0, ww0, st.layout.views_from_flat(p_gbuf), ex_norm_0[p_eid], rms_norm_eps, acc_0
+                    )
+                    done_si = torch.cuda.Event()
+                    done_si.record(cur_s0)
+                    self._staging_busy_evs[0][p_si] = done_si
             else:
-                for si, (eid, rslot) in enumerate(wave):
-                    gbuf = self._gpu_staging[0][si, :tb]
-                    gbuf.copy_(st.ram_pool[rslot])
-                    wevs.append((eid, gbuf, None))
-            for eid, gbuf, ev in wevs:
-                if ev is not None and use_cuda:
-                    torch.cuda.current_stream(self.devices[0]).wait_event(ev)
-                rows0, ww0 = expert_slices[eid]
-                self._run_expert_on_gpu(
-                    x, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
-                )
+                for wave in ram0_waves[1:]:
+                    for si, (eid, rslot) in enumerate(wave):
+                        gbuf = self._gpu_staging[0][si, :tb]
+                        gbuf.copy_(st.ram_pool[rslot])
+                        rows0, ww0 = expert_slices[eid]
+                        self._run_expert_on_gpu(
+                            x_fp16_0, rows0, ww0, st.layout.views_from_flat(gbuf), ex_norm_0[eid], rms_norm_eps, acc_0
+                        )
 
         # 5) Fallback disk misses (only happens if total VRAM + RAM < 254.7 GiB, e.g. 1x A40!)
         if disk_misses:
