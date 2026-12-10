@@ -30,6 +30,11 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.activation.activation import relu2
+from sglang.srt.layers.moe.exl3_fused_kernels import (
+    fused_relu2_inplace_,
+    fused_rmsnorm_scale_weighted_reduce1,
+    fused_rmsnorm_scale_weighted_scatter_add,
+)
 from sglang.srt.layers.quantization.exl3 import (
     CODEBOOK_MCG,
     CODEBOOK_MUL1,
@@ -716,8 +721,7 @@ class Exl3TieredExpertStore:
             x_fp16, views.up_trellis, h_up, views.up_suh, x_had, views.up_svh,
             -1, self._mcg, self._mul1, 0,
         )
-        torch.relu_(h_up)
-        h_up.mul_(h_up)
+        fused_relu2_inplace_(h_up)
         ext.exl3_gemm(
             h_up, views.dn_trellis, y_out_row, views.dn_suh, h_up_had, views.dn_svh,
             -1, self._mcg, self._mul1, 0,
@@ -732,18 +736,23 @@ class Exl3TieredExpertStore:
         rms_norm_eps: float,
         acc_g: torch.Tensor,
     ) -> None:
-        """Single batched rms_norm + per-expert scale + weighted sum for all experts on GPU g."""
+        """Single fused Triton kernel: rms_norm + per-expert scale + weighted sum for GPU g."""
         k_g = len(eids_done)
         if k_g == 0:
             acc_g.zero_()
             return
         dev = acc_g.device
+        idx_t = torch.tensor(eids_done, dtype=torch.long, device=dev)
+        w_t = torch.tensor(ws_done, dtype=torch.float32, device=dev)
+        if acc_g.is_cuda:
+            fused_rmsnorm_scale_weighted_reduce1(
+                y_batch[:k_g], idx_t, w_t, ex_norm_g, acc_g, rms_norm_eps
+            )
+            return
         h_dim = y_batch.shape[-1]
         yb = F.rms_norm(y_batch[:k_g].float(), (h_dim,), eps=rms_norm_eps)
-        idx_t = torch.tensor(eids_done, dtype=torch.long, device=dev)
-        w_t = torch.tensor(ws_done, dtype=torch.float32, device=dev).unsqueeze(1)
         yb.mul_(ex_norm_g.index_select(0, idx_t))
-        yb.mul_(w_t)
+        yb.mul_(w_t.unsqueeze(1))
         torch.sum(yb, dim=0, keepdim=True, out=acc_g)
 
     def _run_expert_decode1_fast(
@@ -1124,8 +1133,7 @@ class Exl3TieredExpertStore:
             x_in, views.up_trellis, h_up, views.up_suh, x_had, views.up_svh,
             -1, self._mcg, self._mul1, 0,
         )
-        torch.relu_(h_up)
-        h_up.mul_(h_up)
+        fused_relu2_inplace_(h_up)
         ext.exl3_gemm(
             h_up, views.dn_trellis, y_out_slice, views.dn_suh, h_up_had, views.dn_svh,
             -1, self._mcg, self._mul1, 0,
@@ -1142,8 +1150,20 @@ class Exl3TieredExpertStore:
         rms_norm_eps: float,
         acc_g: torch.Tensor,
     ) -> None:
-        """Single batched rms_norm + per-expert scale + weighted index_add_ for all experts on GPU g."""
+        """Single fused Triton kernel: rms_norm + per-expert scale + weighted scatter-add."""
         if tot_rows == 0:
+            return
+        if acc_g.is_cuda:
+            fused_rmsnorm_scale_weighted_scatter_add(
+                y=y_batch[:tot_rows],
+                tok_rows=all_r_g,
+                weights=all_w_g,
+                ex_norm_table=ex_norm_g,
+                acc=acc_g,
+                eps=rms_norm_eps,
+                eids=all_eid_g,
+                single_eid=-1,
+            )
             return
         h_dim = y_batch.shape[-1]
         yb = F.rms_norm(y_batch[:tot_rows].float(), (h_dim,), eps=rms_norm_eps)
@@ -1195,10 +1215,26 @@ class Exl3TieredExpertStore:
             out_dtype=torch.float16 if x_dev.is_cuda else x_dev.dtype,
         )
         if x_dev.is_cuda:
-            torch.relu_(h_up)
-            h_up.mul_(h_up)
-        else:
-            h_up = relu2(h_up, fast_math=False)
+            fused_relu2_inplace_(h_up)
+            y_fp16 = exl3_matmul(
+                h_up,
+                views.dn_trellis,
+                views.dn_suh,
+                views.dn_svh,
+                codebook_id=self.codebook_id,
+                out_dtype=torch.float16,
+            )
+            fused_rmsnorm_scale_weighted_scatter_add(
+                y=y_fp16,
+                tok_rows=rows,
+                weights=ww,
+                ex_norm_table=ex_norm_row.unsqueeze(0),
+                acc=acc_dev,
+                eps=rms_norm_eps,
+                single_eid=0,
+            )
+            return
+        h_up = relu2(h_up, fast_math=False)
         y = exl3_matmul(
             h_up,
             views.dn_trellis,
