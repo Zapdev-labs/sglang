@@ -46,7 +46,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         # Ergo has 48 SWA layers (window=512) vs 16 global layers. At long context (16k-128k),
         # default swa_full_tokens_ratio=0.8 wastes >70% of KV VRAM on SWA slots; cap SWA to ~4096
         # tokens so 64K global KV fits in ~4.75 GiB BF16 on GPU 0 alongside DSpark.
-        overrides["swa_full_tokens_ratio"] = min(0.8, max(0.05, 4096.0 / float(cfg.context_length)))
+        overrides["swa_full_tokens_ratio"] = min(0.8, max(0.03, 4096.0 / float(cfg.context_length)))
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     if cfg.ep_size > 1:
